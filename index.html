@@ -278,18 +278,32 @@ function b64Bytes(b64) {
 }
 
 // Person segmenter, built entirely from files in lib/: no network, works from file:// too.
-let segmenterPromise = null;
+// The decoded model and compiled WebAssembly are kept, so a failed start can be retried
+// (e.g. after the browser's graphics process restarts) without reloading the page.
+let segmenterPromise = null, segAssets = null, segError = '';
+function hasWebGL() {
+  try { const c = document.createElement('canvas'); return !!(c.getContext('webgl2') || c.getContext('webgl')); }
+  catch { return false; }
+}
+async function segmenterAssets() {
+  if (!segAssets) {
+    await Promise.all(['lib/mediapipe-vision.js', 'lib/mediapipe-wasm-loader.js',
+                       'lib/mediapipe-wasm-data.js', 'lib/selfie-model-data.js'].map(loadScript));
+    const model = b64Bytes(self.MP_MODEL_B64);
+    // Compile the WebAssembly once, from memory (no fetch, so it also works from file://).
+    const wasmModule = await WebAssembly.compile(b64Bytes(self.MP_WASM_B64));
+    segAssets = { ImageSegmenter: self.MPVision.ImageSegmenter, factory: self.ModuleFactory, model, wasmModule };
+    delete self.MP_WASM_B64; delete self.MP_MODEL_B64;            // free ~40 MB of strings
+  }
+  return segAssets;
+}
+// Resolves to a segmenter, or null with segError set to 'nogl' (the browser has no WebGL right
+// now, which MediaPipe needs even to read the photo in) or 'error'.
 function loadSegmenter() {
   if (!segmenterPromise) {
     segmenterPromise = (async () => {
-      await Promise.all(['lib/mediapipe-vision.js', 'lib/mediapipe-wasm-loader.js',
-                         'lib/mediapipe-wasm-data.js', 'lib/selfie-model-data.js'].map(loadScript));
-      const { ImageSegmenter } = self.MPVision;
-      const factory = self.ModuleFactory;
-      const model = b64Bytes(self.MP_MODEL_B64);
-      // Compile the WebAssembly once, from memory (no fetch, so it also works from file://).
-      const wasmModule = await WebAssembly.compile(b64Bytes(self.MP_WASM_B64));
-      delete self.MP_WASM_B64; delete self.MP_MODEL_B64;          // free ~40 MB of strings
+      if (!hasWebGL()) { segError = 'nogl'; throw new Error('WebGL is not available in this browser right now'); }
+      const { ImageSegmenter, factory, model, wasmModule } = await segmenterAssets();
       // Empty loader path: MediaPipe then uses the already-loaded self.ModuleFactory.
       // Emscripten's standard instantiateWasm hook hands it our compiled module, so the
       // .wasm file is never requested.
@@ -309,10 +323,29 @@ function loadSegmenter() {
           outputConfidenceMasks: true,
         });
       };
-      try { return await make('GPU'); } catch (e) { console.warn('GPU segmenter failed, using CPU:', e); return await make('CPU'); }
-    })().catch(err => { console.warn('Person segmenter unavailable:', err); segmenterPromise = null; return null; });
+      let seg;
+      try { seg = await make('GPU'); } catch (e) { console.warn('GPU segmenter failed, using CPU:', e); seg = await make('CPU'); }
+      segError = '';
+      return seg;
+    })().catch(err => {
+      console.warn('Person segmenter unavailable:', err);
+      if (segError !== 'nogl') segError = 'error';
+      segmenterPromise = null;                                     // try again with the next photo
+      return null;
+    });
   }
   return segmenterPromise;
+}
+function segNote() {
+  return segError === 'nogl'
+    ? "Couldn't find the person: the browser's graphics (WebGL) is off right now. Restart the browser and try again."
+    : "Couldn't start the person finder. Try the photo again.";
+}
+// Throw away a segmenter that stopped working (its graphics context was lost), so the next
+// call builds a fresh one.
+function dropSegmenter(seg) {
+  segmenterPromise = null;
+  try { seg.close(); } catch {}
 }
 
 // Returns {alpha, face} at w x h, or null. Categories: 0 background, 1 hair, 2 body skin, 3 face skin, 4 clothes, 5 other.
@@ -385,10 +418,14 @@ async function analyse(src, usePerson, pass = 0) {
 
   let alpha = null, face = null, mode = 'colour', note = '';
   if (usePerson) {
-    const seg = await loadSegmenter();
-    if (!seg) note = 'Person model could not load (offline?), so a simple colour guess removed the background.';
+    let seg = await loadSegmenter(), r = null;
+    // One retry with a fresh segmenter if the first one fails mid-way (lost graphics context).
+    for (let attempt = 0; seg && attempt < 2; attempt++) {
+      try { r = segmentPerson(seg, c, w, h); segError = ''; break; }
+      catch (e) { console.warn('Segmentation failed:', e); dropSegmenter(seg); segError = hasWebGL() ? 'error' : 'nogl'; seg = attempt ? null : await loadSegmenter(); }
+    }
+    if (segError) note = segNote() + ' A simple colour cut-out was used instead.';
     else {
-      const r = segmentPerson(seg, c, w, h);
       let cov = 0;
       if (r) for (let i = 0; i < n; i++) if (r.alpha[i] > 0.5) cov++;
       if (r && cov > n * 0.06) { alpha = r.alpha; face = r.face; mode = 'person'; }
@@ -422,6 +459,30 @@ async function analyse(src, usePerson, pass = 0) {
       crop.getContext('2d').drawImage(src, cx0, cy0, cx1 - cx0, cy1 - cy0, 0, 0, crop.width, crop.height);
       const zoomed = await analyse(crop, true, 1);
       if (zoomed && zoomed.mode === 'person') { zoomed.dropped += subj.dropped; return zoomed; }
+    }
+  }
+
+  // Where the photo's own edge cuts through the body (a chest cut off at the bottom, an arm at
+  // the side), fade the body out towards that edge instead of ending on a hard straight line.
+  // The faded part is drawn as thinning smoke, like a painted bust.
+  {
+    let sx0 = w, sy0 = h, sx1 = -1, sy1 = -1;
+    for (let y = 0; y < h; y++) for (let x = 0; x < w; x++)
+      if (alpha[y * w + x] > 0.5) { if (x < sx0) sx0 = x; if (x > sx1) sx1 = x; if (y < sy0) sy0 = y; if (y > sy1) sy1 = y; }
+    if (sx1 >= 0) {
+      const sbw = sx1 - sx0 + 1, sbh = sy1 - sy0 + 1;
+      let cb = 0, ct = 0, cl = 0, cr = 0;
+      for (let x = 0; x < w; x++) { if (alpha[(h - 1) * w + x] > 0.5) cb++; if (alpha[x] > 0.5) ct++; }
+      for (let y = 0; y < h; y++) { if (alpha[y * w] > 0.5) cl++; if (alpha[y * w + w - 1] > 0.5) cr++; }
+      const bandB = cb > w * 0.03 ? 0.24 * sbh : 0, bandT = ct > w * 0.03 ? 0.06 * sbh : 0;
+      const bandL = cl > h * 0.03 ? 0.12 * sbw : 0, bandR = cr > h * 0.03 ? 0.12 * sbw : 0;
+      const ramp = (d, band) => { if (!band) return 1; const t = Math.min(1, d / band); return t * t * (3 - 2 * t); };
+      if (bandB || bandT || bandL || bandR)
+        for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+          const i = y * w + x;
+          if (alpha[i] <= 0) continue;
+          alpha[i] *= Math.min(ramp(h - 1 - y, bandB), ramp(y, bandT), ramp(x, bandL), ramp(w - 1 - x, bandR));
+        }
     }
   }
 
@@ -489,8 +550,8 @@ async function analyse(src, usePerson, pass = 0) {
   // bounding box of the subject, so it is framed and centred regardless of the original crop
   let x0 = w, y0 = h, x1 = 0, y1 = 0;
   for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
-    if (alpha[y * w + x] > 0.5) { if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y; }
-  }
+    if (alpha[y * w + x] > 0.12) { if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y; }
+  }   // (0.12, not 0.5: the faded bust edge stays inside the frame)
   if (x1 < x0) { x0 = 0; y0 = 0; x1 = w - 1; y1 = h - 1; }
 
   // depth: rounded silhouette, face slightly forward
@@ -501,18 +562,41 @@ async function analyse(src, usePerson, pass = 0) {
   // colour: the photo's own colour, with very light form shading (no invented highlights)
   const col = new Uint8ClampedArray(n * 3);
   const Lx = -0.45, Ly = -0.55, Lz = 0.7, ll = Math.hypot(Lx, Ly, Lz);
+  const shadeImg = new ImageData(w, h), matteImg = new ImageData(w, h);
+  const soft = boxBlur(alpha, w, h, 1);   // the photo cut-out gets a slightly softer edge than the matte
   for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
     const i = y * w + x;
-    if (weight[i] <= 0) continue;
     const il = x > 0 ? i - 1 : i, ir = x < w - 1 ? i + 1 : i, iu = y > 0 ? i - w : i, id = y < h - 1 ? i + w : i;
     const nx = -(hgt[ir] - hgt[il]) * 4, ny = -(hgt[id] - hgt[iu]) * 4;
     const ndl = Math.max(0, (nx * Lx + ny * Ly + Lz) / (Math.hypot(nx, ny, 1) * ll));
     const shade = 0.82 + 0.26 * ndl;
+    const sv = Math.min(255, shade * 236);
+    shadeImg.data[i * 4] = shadeImg.data[i * 4 + 1] = shadeImg.data[i * 4 + 2] = sv; shadeImg.data[i * 4 + 3] = 255;
+    matteImg.data[i * 4] = matteImg.data[i * 4 + 1] = matteImg.data[i * 4 + 2] = 255; matteImg.data[i * 4 + 3] = Math.min(alpha[i], soft[i]) * 255;
+    if (weight[i] <= 0) continue;
     col[i * 3] = d[i * 4] * shade;
     col[i * 3 + 1] = d[i * 4 + 1] * shade;
     col[i * 3 + 2] = d[i * 4 + 2] * shade;
   }
-  return { w, h, alpha, focus, weight, cdf, total, col, hgt, bbox: { x0, y0, x1, y1 }, mode, hasFace, note,
+
+  // The finished portrait: the photo itself at up to 1200 px, cut out by the same matte and
+  // given the same light shading. It fades in under the last moments of forming, so the face
+  // ends with the photo's full detail instead of the gaps between dots.
+  const us = Math.max(1, Math.min(1200 / Math.max(w, h), 1 / k));
+  const cut = document.createElement('canvas');
+  cut.width = Math.round(w * us); cut.height = Math.round(h * us);
+  {
+    const ug = cut.getContext('2d');
+    ug.imageSmoothingQuality = 'high';
+    ug.drawImage(src, 0, 0, cut.width, cut.height);
+    const tmp = document.createElement('canvas'); tmp.width = w; tmp.height = h;
+    const tg = tmp.getContext('2d');
+    tg.putImageData(shadeImg, 0, 0);
+    ug.globalCompositeOperation = 'multiply'; ug.drawImage(tmp, 0, 0, cut.width, cut.height);
+    tg.clearRect(0, 0, w, h); tg.putImageData(matteImg, 0, 0);
+    ug.globalCompositeOperation = 'destination-in'; ug.drawImage(tmp, 0, 0, cut.width, cut.height);
+  }
+  return { w, h, alpha, focus, weight, cdf, total, col, hgt, cut, bbox: { x0, y0, x1, y1 }, mode, hasFace, note,
            fcx: cx0, fcy: cy0, fr, faces: faces.length, people, dropped: subj.dropped };
 }
 
@@ -653,7 +737,10 @@ function layout() {
   if (!shape) return;
   const { w, hgt, bbox } = shape;
   const bw = bbox.x1 - bbox.x0 + 1, bh = bbox.y1 - bbox.y0 + 1;
-  const dw = Math.min(stage.w * 0.6, stage.h * 0.8 * (bw / bh));
+  // As large as the arch allows: the arch's width is set by the side ornaments (see archBox),
+  // its height by the reserved strips; the portrait fills it less the padding.
+  const A = archBox();
+  const dw = Math.min(2 * (A.fwMax - A.pad), (stage.h - A.pad * 1.3 - 30) * (bw / bh));
   const cell = dw / bw;
   const depth = dw * 0.25;
   const bcx = (bbox.x0 + bbox.x1 + 1) / 2, bcy = (bbox.y0 + bbox.y1 + 1) / 2;
@@ -669,7 +756,7 @@ function layout() {
   // Paint coarse to fine (as in Hertzmann's layered painting): big dots first, detail dots on top,
   // so eyes, mouth and edges are never covered by a large skin dot.
   P.sort((a, b) => b.ps - a.ps);
-  shape.dw = dw; shape.dh = dw * bh / bw; shape.cell = cell;
+  shape.dw = dw; shape.dh = dw * bh / bw; shape.cell = cell; shape.bcx = bcx; shape.bcy = bcy;
   shape.faceX = stage.cx + (shape.fcx - bcx) * cell;   // where the halo goes
   shape.faceY = stage.cy + (shape.fcy - bcy) * cell;
   shape.faceR = shape.fr * cell;
@@ -687,6 +774,17 @@ function rebuildParticles() {
    around the figure, a border that is part of the composition, and whiplash (S-curve) stems
    with leaves that end in a coil. Silver line work on charcoal; red only as small accents. */
 const SIL = a => `rgba(197,203,211,${a})`;
+// Shared measurements of the frame: border margin, side-ornament width, and how far the arch
+// may reach to each side. On phones the side stems are left out, so the arch can go wider.
+function archBox() {
+  const m = Math.max(14, Math.min(W, H) * 0.025);
+  const side = Math.min(90, W * 0.07), amp = Math.min(60, W * 0.045);
+  const phone = W <= 640;
+  const pad = phone ? 18 : 30;
+  const stemSpace = side * 1.15 + amp + 28;           // room the side stems need (see stems())
+  const fwMax = W / 2 - m - (phone ? 10 : stemSpace);
+  return { m, side, amp, pad, fwMax, stemSpace };
+}
 const RED = '#E53A2F';
 function concaveRect(f, x0, y0, x1, y1, c) {      // rectangle with scooped corners
   f.beginPath();
@@ -760,7 +858,7 @@ function buildFrame() {
   const f = frameCv.getContext('2d');
   f.setTransform(DPR, 0, 0, DPR, 0, 0);
   f.lineCap = 'round'; f.lineJoin = 'round';
-  const m = Math.max(14, Math.min(W, H) * 0.025);
+  const { m, side, amp, pad, fwMax, stemSpace } = archBox();
 
   // border: two rules with scooped corners, a small ring at each corner
   f.strokeStyle = SIL(0.34); f.lineWidth = 1.2; concaveRect(f, m, m, W - m, H - m, 26); f.stroke();
@@ -768,10 +866,9 @@ function buildFrame() {
   f.strokeStyle = SIL(0.34); f.lineWidth = 1;
   for (const [x, y] of [[m, m], [W - m, m], [m, H - m], [W - m, H - m]]) { f.beginPath(); f.arc(x, y, 5, 0, Math.PI * 2); f.stroke(); }
 
-  const side = Math.min(90, W * 0.07), amp = Math.min(60, W * 0.045);
   // whiplash stems climbing the sides; skipped where they would run into the content
   const stems = clearX => {
-    if (clearX !== undefined && clearX < m + side * 1.15 + amp + 12) return;
+    if (clearX !== undefined && clearX < m + stemSpace - 16) return;
     stem(f, m + side * 0.55, H - m - 8, H * 0.3, 1, amp, 2.3, 0.3, true);
     stem(f, W - m - side * 0.55, H - m - 8, H * 0.3, -1, amp, 2.3, 0.3, true);
     stem(f, m + side * 1.15, H - m - 8, H * 0.52, 1, amp * 0.7, 1.7, 0.16, false);
@@ -805,20 +902,29 @@ function buildFrame() {
   let hx = shape.faceX, hy = shape.faceY;
   let R = shape.hasFace ? shape.faceR * 2.7 : Math.max(shape.dw, shape.dh) * 0.42;
   R = Math.max(50, Math.min(R, Math.min(W, H) * 0.32));
-  halo(f, hx, hy, R, false);
-  stems(stage.cx - Math.max(shape.dw / 2 + 46, R + 26) - 16);   // only where they clear the arch
 
-  // arch around the figure, its dome clearing the halo
-  const pad = 46;
-  const fw = Math.min(W / 2 - m - side * 1.6, Math.max(shape.dw / 2 + pad, R + 26));
-  const bottom = Math.min(stage.bottom - 20, stage.cy + shape.dh / 2 + pad * 0.5);
-  const top = Math.max(stage.top + 8, Math.min(stage.cy - shape.dh / 2 - pad, hy - R - 22));
+  // arch around the figure, its dome clearing the halo. A narrow figure gets a round dome;
+  // a wide one (a couple, a group) a flatter basket dome, so the arch never towers over it.
   const cx = stage.cx;
+  const fw = Math.min(fwMax, Math.max(shape.dw / 2 + pad, Math.abs(hx - cx) + R + 18));
+  const bottom = Math.min(stage.bottom - 20, stage.cy + shape.dh / 2 + pad * 0.3);
+  const top = Math.max(stage.top + 8, Math.min(stage.cy - shape.dh / 2 - pad, hy - R - 22));
+  const ry = Math.min(fw, (bottom - top) * 0.55);
+  // the halo must sit wholly inside the arch: shrink it until every point of its rim is inside
+  const inside = (x, y) => {
+    const ex = (x - cx) / (fw - 14), ey = (y - top - ry) / (ry - 14);
+    return y >= top + ry ? Math.abs(ex) <= 1 : ex * ex + ey * ey <= 1;
+  };
+  const fits = r => { for (let t = 0; t < 64; t++) { const a = t / 64 * 2 * Math.PI;
+    if (!inside(hx + Math.cos(a) * r, hy + Math.sin(a) * r)) return false; } return true; };
+  while (R > 40 && !fits(R)) R *= 0.95;
+  halo(f, hx, hy, R, false);
+  stems(cx - fw - 16);   // only where they clear the arch
   const arch = (inset, a, lw) => {
     f.strokeStyle = SIL(a); f.lineWidth = lw;
     f.beginPath();
-    f.moveTo(cx - fw + inset, bottom); f.lineTo(cx - fw + inset, top + fw);
-    f.arc(cx, top + fw, fw - inset, Math.PI, 2 * Math.PI);
+    f.moveTo(cx - fw + inset, bottom); f.lineTo(cx - fw + inset, top + ry);
+    f.ellipse(cx, top + ry, fw - inset, ry - inset, 0, Math.PI, 2 * Math.PI);
     f.lineTo(cx + fw - inset, bottom);
     f.stroke();
   };
@@ -854,17 +960,20 @@ async function useSource(src, usePerson) {
   try {
     await new Promise(r => setTimeout(r, 30));          // let the message paint first
     const s = await analyse(src, usePerson);
-    if (!s) { toast('No clear subject found. Try a photo where the person stands out from the background.', 6000); return; }
+    if (!s) {
+      toast(usePerson && segError ? segNote() : 'No clear subject found. Try a photo where the person stands out from the background.', 10000);
+      return;
+    }
     shape = s;
     picks(); layout(); buildFrame();
     restartFromSmoke();
     emptyEl.hidden = true; barEl.hidden = false; wake();
-    const extra = s.dropped ? ' Background people left out.' : '';
+    const extra = s.dropped && s.mode === 'person' ? ' Background people left out.' : '';
     toast(s.mode === 'person'
       ? (s.faces > 1 ? `Background removed · ${s.faces} faces in focus.`
          : s.hasFace ? 'Background removed · face in focus.'
          : 'Background removed · no face found.') + extra
-      : (s.note || 'Shape ready.') + extra, 5000);
+      : (s.note || 'Shape ready.') + extra, s.note ? 10000 : 5000);
   } catch (err) {
     console.error(err);
     toast('Something went wrong reading that image.', 6000);
@@ -969,7 +1078,9 @@ function step(dt) {
     let x = p.fx, y = p.fy, s = p.smokeS, a = smokeA, key = SILVER_K;   // faint puffs: wisps, not a white mass
     if (E > 0.001) {
       const xr = p.lx * ca + p.lz * sa, zr = -p.lx * sa + p.lz * ca;
-      const f = FOC / (FOC + zr);
+      // perspective relative to the unrotated pose: with no sway every dot sits exactly on
+      // its photo pixel (so the dots and the finished photo line up); sway adds parallax
+      const f = (FOC + p.lz) / (FOC + zr);
       let tx = stage.cx + xr * f, ty = stage.cy + p.ly * f;
       if (p.drift > 0.15) {                         // the portrait's edges keep breathing smoke
         const c = flowAt(tx, ty);
@@ -983,6 +1094,21 @@ function step(dt) {
     p.x = x; p.y = y;
     ctx.globalAlpha = a > 1 ? 1 : a;
     ctx.drawImage(spriteFor(key), x - s / 2, y - s / 2, s, s);
+  }
+  // The finished portrait: the cut-out photo fades in over the last part of forming (the
+  // dots stay visible through it as texture) and is the first thing to go when it dissolves.
+  if (shape && shape.cut && paint) {
+    const ss = (a, b, v) => { const t = Math.min(1, Math.max(0, (v - a) / (b - a))); return t * t * (3 - 2 * t); };
+    const u = ss(0.86, 1, Gs);
+    if (u > 0.002) {
+      const c = shape.cell;
+      ctx.save();
+      ctx.globalAlpha = u * (rot ? 0.55 : 0.82);    // with sway the dots move in depth, so the photo stays fainter
+      ctx.translate(stage.cx, stage.cy);
+      ctx.scale(ca, 1);
+      ctx.drawImage(shape.cut, -shape.bcx * c, -shape.bcy * c, shape.w * c, shape.h * c);
+      ctx.restore();
+    }
   }
   ctx.globalAlpha = 1;
 }

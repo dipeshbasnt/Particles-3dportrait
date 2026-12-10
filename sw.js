@@ -1,7 +1,7 @@
 /* Service worker: after the first visit to the hosted page (e.g. GitHub Pages), everything is
    kept on the device, so the app opens and works with no internet connection.
    Bump VERSION whenever any file in FILES changes, so visitors get the new copy. */
-const VERSION = 'smoke-portrait-v1';
+const VERSION = 'smoke-portrait-v3';
 const FILES = [
   './',
   'index.html',
