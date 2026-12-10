@@ -1,0 +1,13 @@
+{
+  "name": "Smoke Portrait",
+  "short_name": "Smoke Portrait",
+  "description": "Turn a photo of a person into an animated portrait that condenses out of smoke. Works offline.",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#222326",
+  "theme_color": "#222326",
+  "icons": [
+    { "src": "icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any" }
+  ]
+}

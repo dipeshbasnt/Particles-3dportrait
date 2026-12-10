@@ -1,0 +1,1187 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<!-- Nothing may connect outside this folder: keeps photos on the device and stops the
+     usage report MediaPipe would otherwise send to Google. 'wasm-unsafe-eval' lets the
+     person model (WebAssembly) run. -->
+<meta http-equiv="Content-Security-Policy"
+      content="default-src 'self'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data:; media-src 'self' blob:; connect-src 'self' blob: data:; worker-src 'self' blob:; object-src 'none'; base-uri 'none'">
+<title>Smoke Portrait</title>
+<meta name="description" content="Turn a photo of a person into an animated portrait that condenses out of smoke. Runs offline; photos never leave your device.">
+<meta name="theme-color" content="#222326">
+<meta name="color-scheme" content="dark">
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<style>
+  /* 60-30-10 palette: charcoal (60%), moonlit silver (30%), signal red (10%) */
+  :root{--charcoal:#222326;--panel:#2A2C30;--silver:#C5CBD3;--silver-dim:#8E96A3;--line:#4A4E57;--red:#E53A2F;--red-hi:#F04A3E}
+  html,body{margin:0;height:100%;background:var(--charcoal);overflow:hidden;font-family:system-ui,-apple-system,"Segoe UI",sans-serif;color:var(--silver)}
+  body.idle{cursor:none}
+  canvas{display:block;width:100vw;height:100vh}
+  [hidden]{display:none!important}
+  button{font:inherit;color:var(--silver);background:transparent;border:1px solid var(--line);border-radius:999px;padding:8px 14px;cursor:pointer;transition:border-color .15s,color .15s,background .15s}
+  button:hover{border-color:var(--silver);color:#fff}
+  button:disabled{opacity:.45;cursor:progress}
+  button.primary{background:var(--red);border-color:var(--red);color:#fff;font-weight:600}
+  button.primary:hover{background:var(--red-hi);border-color:var(--red-hi)}
+  button.link{border:0;padding:0;border-radius:0;text-decoration:underline;text-underline-offset:3px}
+  button:focus-visible,input:focus-visible{outline:2px solid var(--red);outline-offset:2px}
+  .panel{background:rgba(42,44,48,.9);border:1px solid var(--line);backdrop-filter:blur(8px)}
+
+  /* Welcome: one clear action, shown until there is a portrait */
+  #empty{position:fixed;left:50%;top:50%;transform:translate(-50%,-50%);width:min(380px,84vw);box-sizing:border-box;text-align:center;
+         padding:46px 30px 26px;border-radius:50% 50% 16px 16px / 110px 110px 16px 16px;background:rgba(34,35,38,.94)}
+  /* the canvas draws an arch around this card (see buildFrame), so it must keep this exact shape */
+  body.dragging #empty{border-color:var(--red)}
+  body.dragging::after{content:"Drop the photo";position:fixed;inset:12px;border:2px dashed var(--red);border-radius:18px;display:grid;place-items:center;
+                       font:italic 28px Georgia,serif;color:#fff;background:rgba(34,35,38,.6);pointer-events:none;z-index:30}
+  #empty h1{margin:0 0 10px;font-family:Georgia,"Times New Roman",serif;font-style:italic;font-weight:400;font-size:32px;letter-spacing:.01em}
+  #empty h1 span{color:var(--red)}
+  #empty .lead{margin:0 0 22px;font-size:15px;line-height:1.5}
+  #empty .primary{padding:12px 26px;font-size:15px}
+  #empty .hint{margin:14px 0 0;font-size:13px;color:var(--silver-dim)}
+  #empty .note{margin:18px 0 0;font-size:11.5px;line-height:1.45;color:var(--silver-dim)}
+
+  /* Toolbar: bottom centre, fades away when the mouse is idle (like a video player) */
+  #bar{position:fixed;left:50%;bottom:24px;transform:translateX(-50%);display:flex;align-items:center;gap:6px;padding:7px;border-radius:999px;
+       font-size:13.5px;white-space:nowrap;transition:opacity .4s ease,transform .4s ease}
+  #bar.idle{opacity:0;transform:translate(-50%,14px);pointer-events:none}
+  #bar .sep{width:1px;height:22px;background:var(--line);margin:0 4px}
+  #recLabel{display:inline-block;color:#fff;padding:0 8px}
+  #recLabel::first-letter{color:var(--red)}
+  #settings{position:fixed;left:50%;bottom:84px;transform:translateX(-50%);width:270px;box-sizing:border-box;padding:14px 16px;border-radius:14px;
+            display:flex;flex-direction:column;gap:12px;font-size:13.5px}
+  #settings label{display:flex;justify-content:space-between;align-items:center;gap:10px}
+  #settings input{accent-color:var(--red)}
+  #settings input[type=range]{width:110px}
+  #toast{position:fixed;left:50%;top:14px;transform:translate(-50%,-8px);max-width:min(520px,86vw);padding:10px 16px;border-radius:12px;
+         font-size:13.5px;line-height:1.45;text-align:center;opacity:0;pointer-events:none;transition:opacity .3s,transform .3s}
+  #toast.show{opacity:1;transform:translate(-50%,0)}
+  @media (max-width:640px){#bar{flex-wrap:wrap;justify-content:center;border-radius:18px;width:calc(100vw - 24px);box-sizing:border-box;bottom:12px}#bar .sep{display:none}}
+  @media (prefers-reduced-motion:reduce){#bar,#toast{transition:none}}
+</style>
+</head>
+<body>
+<canvas id="c" role="img" aria-label="Smoke portrait artwork"></canvas>
+<noscript><p style="position:fixed;inset:0;display:grid;place-items:center;margin:0;padding:24px;text-align:center;color:#C5CBD3">Smoke Portrait needs JavaScript turned on.</p></noscript>
+
+<section id="empty" class="panel" aria-labelledby="emptyTitle">
+  <h1 id="emptyTitle">Smoke <span>&middot;</span> Portrait</h1>
+  <p class="lead">Turn a photo of a person into a portrait that condenses out of smoke.</p>
+  <button id="pick" class="primary">Choose photo…</button>
+  <p class="hint">or drop a photo anywhere &middot; <button id="demo" class="link">try the demo</button></p>
+  <p class="note" id="emptyNote">Works offline. Photos never leave this device.</p>
+</section>
+
+<nav id="bar" class="panel" aria-label="Portrait controls" hidden>
+  <button id="newPhoto">New photo</button>
+  <button id="toggle">Scatter</button>
+  <span class="sep" aria-hidden="true"></span>
+  <button id="savePng" class="primary">Save image</button>
+  <button id="saveGif">Save GIF</button>
+  <button id="saveVid">Save video</button>
+  <span id="recLabel" hidden></span>
+  <button id="cancelRec" hidden>Cancel</button>
+  <span class="sep" aria-hidden="true"></span>
+  <button id="gear" aria-expanded="false" aria-controls="settings">Settings</button>
+</nav>
+
+<div id="settings" class="panel" role="dialog" aria-label="Settings" hidden>
+  <label>Particles <span><input type="range" id="count" min="3000" max="16000" step="500" value="10000"> <span id="countVal">10000</span></span></label>
+  <label>Paint colours <input type="checkbox" id="colors" checked></label>
+  <label>Gentle 3D sway <input type="checkbox" id="rotate"></label>
+  <label>Auto cycle <input type="checkbox" id="auto" checked></label>
+</div>
+
+<div id="toast" class="panel" role="status" aria-live="polite"></div>
+<input type="file" id="file" accept="image/*" hidden>
+
+<script>
+/*
+  How it works (and where each idea comes from):
+  1. Background removal: MediaPipe "selfie multiclass" segmenter (Apache-2.0), run locally.
+     It gives per-pixel confidence for background, hair, body skin, face skin, clothes.
+     Falls back to a colour-based guess only if the model can't load or finds no person.
+  2. Where particles go: importance sampling, as in weighted stippling (Secord 2002; Mould 2007):
+     importance = subject matte x edge strength x focus around the face, placed by error diffusion.
+  3. Particle size: each dot covers the area it represents, so detailed areas get small dots
+     and flat areas get large ones (multi-size marks, after Hertzmann 1998). No gaps, no blur.
+  4. Smoke motion: curl noise (Bridson et al. 2007) - divergence-free, so smoke doesn't clump.
+     Away from the face, particles keep drifting, so the portrait dissolves into smoke at its edges.
+*/
+const cv = document.getElementById('c');
+const ctx = cv.getContext('2d');
+const $ = id => document.getElementById(id);
+const pickBtn = $('pick'), demoBtn = $('demo'), fileIn = $('file'), emptyEl = $('empty'), barEl = $('bar'),
+      newBtn = $('newPhoto'), toggleBtn = $('toggle'), savePngBtn = $('savePng'), saveGifBtn = $('saveGif'),
+      saveVidBtn = $('saveVid'), cancelBtn = $('cancelRec'), recLabel = $('recLabel'), gearBtn = $('gear'),
+      settingsEl = $('settings'), toastEl = $('toast'), countIn = $('count'), countVal = $('countVal'),
+      colorsIn = $('colors'), rotateIn = $('rotate'), autoIn = $('auto');
+
+const MAX_DIM = 420;               // analysis resolution (long side)
+const BG_TOL = 42;                 // colour fallback: distance that still counts as background
+const SILVER = [197, 203, 211];    // moonlit silver: scattering smoke
+
+// Everything loads from lib/ in this folder (see tools/build_lib.py): no CDN, works offline.
+
+let W, H, DPR, stage;
+let N = 10000;
+let P = [];
+let shape = null;
+let T = 0;
+let G = 0, dir = 1, hold = 0;      // G: 0 = all smoke, 1 = full portrait; dir: +1 forming, -1 dissolving
+const FORM_S = 3.5, DISS_S = 3.0;  // seconds to condense / to dissolve
+const HOLD_PORTRAIT = 8, HOLD_SMOKE = 2.5, WINDOW = 0.4;
+let frameCv = null;
+
+/* ---------- layout ---------- */
+function resize() {
+  DPR = Math.min(window.devicePixelRatio || 1, 2);
+  W = window.innerWidth; H = window.innerHeight;
+  cv.width = W * DPR; cv.height = H * DPR;
+  ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  // The artwork keeps clear of the toolbar strip at the bottom (one row, or two on phones),
+  // so the toolbar never covers the portrait or its arch even while it is showing.
+  // A strip at the top stays free for messages in the same way.
+  const reserve = W <= 640 ? 116 : 80, topRes = 64;
+  stage = { left: 0, cx: W / 2, cy: topRes + (H - reserve - topRes) / 2, w: W, h: H - reserve - topRes, top: topRes, bottom: H - reserve };
+}
+window.addEventListener('resize', () => { resize(); layout(); buildFrame(); });
+resize();
+
+/* ---------- sprites (colour-quantised, cached) ---------- */
+const spriteCache = new Map();
+function keyOf(r, g, b) {
+  const c = v => (v < 0 ? 0 : v > 255 ? 255 : v) | 0;
+  return ((c(r) >> 3) << 10) | ((c(g) >> 3) << 5) | (c(b) >> 3);
+}
+const SILVER_K = keyOf(SILVER[0], SILVER[1], SILVER[2]);
+function spriteFor(key) {
+  let s = spriteCache.get(key);
+  if (!s) {
+    s = document.createElement('canvas');
+    s.width = s.height = 32;
+    const x = s.getContext('2d');
+    const r = ((key >> 10) & 31) * 8 + 4, g = ((key >> 5) & 31) * 8 + 4, b = (key & 31) * 8 + 4;
+    const gr = x.createRadialGradient(16, 16, 0, 16, 16, 16);
+    gr.addColorStop(0, `rgba(${r},${g},${b},1)`);
+    gr.addColorStop(0.7, `rgba(${r},${g},${b},0.9)`);
+    gr.addColorStop(1, `rgba(${r},${g},${b},0)`);
+    x.fillStyle = gr;
+    x.fillRect(0, 0, 32, 32);
+    spriteCache.set(key, s);
+  }
+  return s;
+}
+
+/* ---------- curl noise (Bridson et al. 2007) ---------- */
+const PERM = new Uint8Array(512);
+{
+  const p = Array.from({ length: 256 }, (_, i) => i);
+  for (let i = 255; i > 0; i--) { const j = (Math.random() * (i + 1)) | 0; [p[i], p[j]] = [p[j], p[i]]; }
+  for (let i = 0; i < 512; i++) PERM[i] = p[i & 255];
+}
+const fade = t => t * t * t * (t * (t * 6 - 15) + 10);
+const lerp = (a, b, t) => a + (b - a) * t;
+function grad2(h, x, y) {
+  switch (h & 7) {
+    case 0: return x + y; case 1: return -x + y; case 2: return x - y; case 3: return -x - y;
+    case 4: return x; case 5: return -x; case 6: return y; default: return -y;
+  }
+}
+function perlin(x, y) {
+  const fx = Math.floor(x), fy = Math.floor(y);
+  const X = fx & 255, Y = fy & 255;
+  x -= fx; y -= fy;
+  const u = fade(x), v = fade(y);
+  const a = PERM[X] + Y, b = PERM[X + 1] + Y;
+  return lerp(lerp(grad2(PERM[a], x, y), grad2(PERM[b], x - 1, y), u),
+              lerp(grad2(PERM[a + 1], x, y - 1), grad2(PERM[b + 1], x - 1, y - 1), u), v);
+}
+const psi = (x, y, t) => perlin(x, y + t) + 0.5 * perlin(2.1 * x - 0.7 * t, 2.1 * y + 3.3);
+const curl = { x: 0, y: 0 };
+function curlAt(x, y, t) {
+  const e = 0.05;
+  curl.x = (psi(x, y + e, t) - psi(x, y - e, t)) / (2 * e);
+  curl.y = -(psi(x + e, y, t) - psi(x - e, y, t)) / (2 * e);
+  return curl;
+}
+
+// The flow is evaluated once per frame on a coarse grid and interpolated per particle:
+// ~2k noise samples per frame instead of one set per particle.
+const GRID = 24;
+let gW = 0, gH = 0, gVX = null, gVY = null;
+function buildFlow(t) {
+  const cols = Math.ceil(W / GRID) + 4, rows = Math.ceil(H / GRID) + 4;
+  if (cols !== gW || rows !== gH) { gW = cols; gH = rows; gVX = new Float32Array(cols * rows); gVY = new Float32Array(cols * rows); }
+  for (let j = 0; j < rows; j++) for (let i = 0; i < cols; i++) {
+    const c = curlAt((i - 2) * GRID * 0.004, (j - 2) * GRID * 0.004, t);
+    gVX[j * cols + i] = c.x; gVY[j * cols + i] = c.y;
+  }
+}
+function flowAt(x, y) {
+  let gx = x / GRID + 2, gy = y / GRID + 2;
+  gx = gx < 0 ? 0 : gx > gW - 1.001 ? gW - 1.001 : gx;
+  gy = gy < 0 ? 0 : gy > gH - 1.001 ? gH - 1.001 : gy;
+  const i = gx | 0, j = gy | 0, u = gx - i, v = gy - j, o = j * gW + i;
+  curl.x = (gVX[o] * (1 - u) + gVX[o + 1] * u) * (1 - v) + (gVX[o + gW] * (1 - u) + gVX[o + gW + 1] * u) * v;
+  curl.y = (gVY[o] * (1 - u) + gVY[o + 1] * u) * (1 - v) + (gVY[o + gW] * (1 - u) + gVY[o + gW + 1] * u) * v;
+  return curl;
+}
+
+/* ---------- helpers ---------- */
+const rnd = (a, b) => a + Math.random() * (b - a);
+function newParticle() {
+  const x = rnd(0, W), y = rnd(0, H);
+  return { x, y, fx: x, fy: y, fvx: 0, fvy: 0, e: 0,              // f* = free smoke position/velocity
+           pi: -1, key: SILVER_K, keyMid: SILVER_K, lx: 0, ly: 0, lz: 0, areaU: 1, ps: 4, pa: 1, drift: 0,
+           dIn: Math.random(), dOut: Math.random(), smokeS: rnd(6, 16),
+           jx: rnd(-0.5, 0.5), jy: rnd(-0.5, 0.5) };
+}
+function boxBlur(src, w, h, r) {
+  const tmp = new Float32Array(w * h), out = new Float32Array(w * h);
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    let s = 0, c = 0;
+    for (let k = -r; k <= r; k++) { const xx = x + k; if (xx >= 0 && xx < w) { s += src[y * w + xx]; c++; } }
+    tmp[y * w + x] = s / c;
+  }
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    let s = 0, c = 0;
+    for (let k = -r; k <= r; k++) { const yy = y + k; if (yy >= 0 && yy < h) { s += tmp[yy * w + x]; c++; } }
+    out[y * w + x] = s / c;
+  }
+  return out;
+}
+
+/* ---------- person segmentation (MediaPipe, local) ---------- */
+// Loads a classic script. (Plain <script> tags are the one loading method browsers still
+// allow for pages opened by double-click, so every dependency is shipped that way: see
+// tools/build_lib.py.)
+const scriptCache = new Map();
+function loadScript(path) {
+  if (!scriptCache.has(path)) {
+    scriptCache.set(path, new Promise((ok, bad) => {
+      const s = document.createElement('script');
+      s.src = path; s.async = true;
+      s.onload = ok;
+      s.onerror = () => { scriptCache.delete(path); bad(new Error('Missing file: ' + path)); };
+      document.head.appendChild(s);
+    }));
+  }
+  return scriptCache.get(path);
+}
+function b64Bytes(b64) {
+  const bin = atob(b64), out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+// Person segmenter, built entirely from files in lib/: no network, works from file:// too.
+let segmenterPromise = null;
+function loadSegmenter() {
+  if (!segmenterPromise) {
+    segmenterPromise = (async () => {
+      await Promise.all(['lib/mediapipe-vision.js', 'lib/mediapipe-wasm-loader.js',
+                         'lib/mediapipe-wasm-data.js', 'lib/selfie-model-data.js'].map(loadScript));
+      const { ImageSegmenter } = self.MPVision;
+      const factory = self.ModuleFactory;
+      const model = b64Bytes(self.MP_MODEL_B64);
+      // Compile the WebAssembly once, from memory (no fetch, so it also works from file://).
+      const wasmModule = await WebAssembly.compile(b64Bytes(self.MP_WASM_B64));
+      delete self.MP_WASM_B64; delete self.MP_MODEL_B64;          // free ~40 MB of strings
+      // Empty loader path: MediaPipe then uses the already-loaded self.ModuleFactory.
+      // Emscripten's standard instantiateWasm hook hands it our compiled module, so the
+      // .wasm file is never requested.
+      const fileset = { wasmLoaderPath: '', wasmBinaryPath: 'vision_wasm_internal.wasm' };
+      const make = delegate => {
+        self.ModuleFactory = factory;                              // MediaPipe clears these after each use
+        self.Module = {
+          instantiateWasm(imports, done) {
+            WebAssembly.instantiate(wasmModule, imports).then(inst => done(inst, wasmModule));
+            return {};
+          },
+        };
+        return ImageSegmenter.createFromOptions(fileset, {
+          baseOptions: { modelAssetBuffer: model, delegate },
+          runningMode: 'IMAGE',
+          outputCategoryMask: false,
+          outputConfidenceMasks: true,
+        });
+      };
+      try { return await make('GPU'); } catch (e) { console.warn('GPU segmenter failed, using CPU:', e); return await make('CPU'); }
+    })().catch(err => { console.warn('Person segmenter unavailable:', err); segmenterPromise = null; return null; });
+  }
+  return segmenterPromise;
+}
+
+// Returns {alpha, face} at w x h, or null. Categories: 0 background, 1 hair, 2 body skin, 3 face skin, 4 clothes, 5 other.
+function segmentPerson(seg, canvas, w, h) {
+  const res = seg.segment(canvas);
+  try {
+    const m = res.confidenceMasks;
+    if (!m || m.length < 4) return null;
+    const mw = m[0].width, mh = m[0].height;
+    const bg = m[0].getAsFloat32Array(), fc = m[3].getAsFloat32Array();
+    const alpha = new Float32Array(w * h), face = new Float32Array(w * h);
+    for (let y = 0; y < h; y++) {
+      const my = Math.min(mh - 1, Math.floor(y * mh / h));
+      for (let x = 0; x < w; x++) {
+        const j = my * mw + Math.min(mw - 1, Math.floor(x * mw / w));
+        // confidence -> matte: only confident person pixels count; the 0.35-0.65 band stays soft
+        const t = Math.min(1, Math.max(0, ((1 - bg[j]) - 0.35) / 0.3));
+        alpha[y * w + x] = t * t * (3 - 2 * t);
+        face[y * w + x] = fc[j];
+      }
+    }
+    return { alpha, face };
+  } finally {
+    res.close();
+  }
+}
+
+// Fallback for non-person images: remove border-connected areas that match border colours.
+function colourMask(d, w, h) {
+  const n = w * h, bs = [];
+  const addS = i => { if (d[i * 4 + 3] > 200 && bs.length < 400) bs.push(i * 4); };
+  for (let x = 0; x < w; x += 2) { addS(x); addS((h - 1) * w + x); }
+  for (let y = 0; y < h; y += 2) { addS(y * w); addS(y * w + w - 1); }
+  const cand = new Uint8Array(n), tol2 = BG_TOL * BG_TOL;
+  for (let i = 0; i < n; i++) {
+    if (d[i * 4 + 3] < 128) { cand[i] = 1; continue; }
+    const r0 = d[i * 4], g0 = d[i * 4 + 1], b0 = d[i * 4 + 2];
+    for (const j of bs) {
+      const dr = r0 - d[j], dg = g0 - d[j + 1], db = b0 - d[j + 2];
+      if (dr * dr + dg * dg + db * db < tol2) { cand[i] = 1; break; }
+    }
+  }
+  const isBg = new Uint8Array(n), q = new Int32Array(n);
+  let qh = 0, qt = 0;
+  const seed = i => { if (cand[i] && !isBg[i]) { isBg[i] = 1; q[qt++] = i; } };
+  for (let x = 0; x < w; x++) { seed(x); seed((h - 1) * w + x); }
+  for (let y = 0; y < h; y++) { seed(y * w); seed(y * w + w - 1); }
+  while (qh < qt) {
+    const i = q[qh++], x = i % w, y = (i - x) / w;
+    if (x > 0) seed(i - 1); if (x < w - 1) seed(i + 1);
+    if (y > 0) seed(i - w); if (y < h - 1) seed(i + w);
+  }
+  const m = new Float32Array(n);
+  let cnt = 0;
+  for (let i = 0; i < n; i++) if (!isBg[i]) { m[i] = 1; cnt++; }
+  if (cnt < n * 0.005) return null;
+  return boxBlur(m, w, h, 1);      // soften the cut edge slightly
+}
+
+/* ---------- analysis: matte, focus, importance, colour, depth ---------- */
+async function analyse(src, usePerson, pass = 0) {
+  const sw = src.naturalWidth || src.width, sh = src.naturalHeight || src.height;
+  const k = Math.min(1, MAX_DIM / Math.max(sw, sh));
+  const w = Math.max(3, Math.round(sw * k)), h = Math.max(3, Math.round(sh * k)), n = w * h;
+  const c = document.createElement('canvas');
+  c.width = w; c.height = h;
+  const g = c.getContext('2d', { willReadFrequently: true });
+  g.drawImage(src, 0, 0, w, h);
+  const d = g.getImageData(0, 0, w, h).data;
+
+  let alpha = null, face = null, mode = 'colour', note = '';
+  if (usePerson) {
+    const seg = await loadSegmenter();
+    if (!seg) note = 'Person model could not load (offline?), so a simple colour guess removed the background.';
+    else {
+      const r = segmentPerson(seg, c, w, h);
+      let cov = 0;
+      if (r) for (let i = 0; i < n; i++) if (r.alpha[i] > 0.5) cov++;
+      if (r && cov > n * 0.06) { alpha = r.alpha; face = r.face; mode = 'person'; }
+      else note = 'No person found, so a simple colour guess removed the background.';
+    }
+  }
+  if (!alpha) { alpha = colourMask(d, w, h); if (!alpha) return null; }
+
+  // Main subject only: keep the main person (and companions of similar size), drop
+  // bystanders, cut-off people at the edges and stray specks.
+  const subj = mainSubject(alpha, w, h);
+  if (!subj) return null;
+  const keep = subj.keep;
+  for (let i = 0; i < n; i++) if (!keep[i]) { alpha[i] = 0; if (face) face[i] = 0; }
+  const people = subj.count;
+
+  // Zoom in: if the main subject fills only part of the photo, crop the original to it and
+  // analyse again, so the full analysis resolution goes to the people, not the room.
+  if (pass === 0 && mode === 'person') {
+    let bx0 = w, by0 = h, bx1 = -1, by1 = -1;
+    for (let y = 0; y < h; y++) for (let x = 0; x < w; x++)
+      if (keep[y * w + x] && alpha[y * w + x] > 0.5) { if (x < bx0) bx0 = x; if (x > bx1) bx1 = x; if (y < by0) by0 = y; if (y > by1) by1 = y; }
+    const bw = bx1 - bx0 + 1, bh = by1 - by0 + 1;
+    if (bx1 >= 0 && Math.max(bw / w, bh / h) < 0.8) {
+      const mg = 0.06 * Math.max(bw, bh);
+      const cx0 = Math.max(0, (bx0 - mg) / k), cy0 = Math.max(0, (by0 - mg) / k);
+      const cx1 = Math.min(sw, (bx1 + 1 + mg) / k), cy1 = Math.min(sh, (by1 + 1 + mg) / k);
+      const crop = document.createElement('canvas');
+      const ck = Math.min(1, 1600 / Math.max(cx1 - cx0, cy1 - cy0));
+      crop.width = Math.round((cx1 - cx0) * ck); crop.height = Math.round((cy1 - cy0) * ck);
+      crop.getContext('2d').drawImage(src, cx0, cy0, cx1 - cx0, cy1 - cy0, 0, 0, crop.width, crop.height);
+      const zoomed = await analyse(crop, true, 1);
+      if (zoomed && zoomed.mode === 'person') { zoomed.dropped += subj.dropped; return zoomed; }
+    }
+  }
+
+  // luminance + Sobel edge strength
+  const lum = new Float32Array(n);
+  for (let i = 0; i < n; i++) lum[i] = (0.299 * d[i * 4] + 0.587 * d[i * 4 + 1] + 0.114 * d[i * 4 + 2]) / 255;
+  const grad = new Float32Array(n);
+  let gSum = 0, gCnt = 0;
+  for (let y = 1; y < h - 1; y++) for (let x = 1; x < w - 1; x++) {
+    const i = y * w + x;
+    const gx = lum[i - w + 1] + 2 * lum[i + 1] + lum[i + w + 1] - lum[i - w - 1] - 2 * lum[i - 1] - lum[i + w - 1];
+    const gy = lum[i + w - 1] + 2 * lum[i + w] + lum[i + w + 1] - lum[i - w - 1] - 2 * lum[i - w] - lum[i - w + 1];
+    grad[i] = Math.hypot(gx, gy);
+    if (alpha[i] > 0.5) { gSum += grad[i]; gCnt++; }
+  }
+  const gNorm = 3 * (gSum / Math.max(1, gCnt)) + 1e-6;
+
+  // focus: a Gaussian around EACH main face (max of them), so in a group photo every face
+  // gets full detail. (Averaging face pixels would put the focus in the gap between people.)
+  let ax = 0, ay = 0, aw = 0;
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    const i = y * w + x;
+    if (alpha[i] > 0.5) { ax += x * alpha[i]; ay += y * alpha[i]; aw += alpha[i]; }
+  }
+  const faces = face ? findFaces(face, w, h, n) : [];
+  const hasFace = faces.length > 0;
+  const focus = new Float32Array(n);
+  const spots = hasFace ? faces.map(f => ({ x: f.x, y: f.y, s: 1.9 * f.r }))
+                        : [{ x: ax / Math.max(1, aw), y: ay / Math.max(1, aw), s: 0.75 * Math.sqrt(aw / Math.PI) }];
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    let best = 0;
+    for (const sp of spots) {
+      const dx = x - sp.x, dy = y - sp.y, v = Math.exp(-(dx * dx + dy * dy) / (2 * sp.s * sp.s));
+      if (v > best) best = v;
+    }
+    focus[y * w + x] = best;
+  }
+  // halo: behind the one face, or wide enough to sit behind all main faces
+  let cx0 = spots[0].x, cy0 = spots[0].y, fr = hasFace ? faces[0].r : spots[0].s * 0.4;
+  if (faces.length > 1) {
+    cx0 = faces.reduce((a, f) => a + f.x, 0) / faces.length;
+    cy0 = faces.reduce((a, f) => a + f.y, 0) / faces.length;
+    const spread = Math.max(...faces.map(f => Math.hypot(f.x - cx0, f.y - cy0) + 1.6 * f.r));
+    fr = spread / 2.7 * 1.15;
+  }
+
+  // importance = matte x (base + edge detail) x focus.
+  // (Ink stippling also weights darkness, but these dots carry the photo's own colour,
+  //  so darkness weighting would only over-sample shadows and speckle the face.)
+  const weight = new Float32Array(n), cdf = new Float64Array(n);
+  let total = 0;
+  for (let i = 0; i < n; i++) {
+    const a = alpha[i];
+    let wv = 0;
+    if (a > 0.08) {
+      const edge = Math.min(1, grad[i] / gNorm);
+      wv = a * (0.45 + 0.55 * edge) * (0.2 + 1.3 * Math.pow(focus[i], 1.5));
+    }
+    weight[i] = wv;
+    total += wv;
+    cdf[i] = total;
+  }
+  if (total <= 0) return null;
+
+  // bounding box of the subject, so it is framed and centred regardless of the original crop
+  let x0 = w, y0 = h, x1 = 0, y1 = 0;
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    if (alpha[y * w + x] > 0.5) { if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y; }
+  }
+  if (x1 < x0) { x0 = 0; y0 = 0; x1 = w - 1; y1 = h - 1; }
+
+  // depth: rounded silhouette, face slightly forward
+  const bevel = boxBlur(alpha, w, h, Math.max(3, Math.round(Math.min(w, h) * 0.08)));
+  const hgt = new Float32Array(n);
+  for (let i = 0; i < n; i++) hgt[i] = Math.min(1, bevel[i] * 1.6) + (face ? 0.15 * face[i] : 0);
+
+  // colour: the photo's own colour, with very light form shading (no invented highlights)
+  const col = new Uint8ClampedArray(n * 3);
+  const Lx = -0.45, Ly = -0.55, Lz = 0.7, ll = Math.hypot(Lx, Ly, Lz);
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    const i = y * w + x;
+    if (weight[i] <= 0) continue;
+    const il = x > 0 ? i - 1 : i, ir = x < w - 1 ? i + 1 : i, iu = y > 0 ? i - w : i, id = y < h - 1 ? i + w : i;
+    const nx = -(hgt[ir] - hgt[il]) * 4, ny = -(hgt[id] - hgt[iu]) * 4;
+    const ndl = Math.max(0, (nx * Lx + ny * Ly + Lz) / (Math.hypot(nx, ny, 1) * ll));
+    const shade = 0.82 + 0.26 * ndl;
+    col[i * 3] = d[i * 4] * shade;
+    col[i * 3 + 1] = d[i * 4 + 1] * shade;
+    col[i * 3 + 2] = d[i * 4 + 2] * shade;
+  }
+  return { w, h, alpha, focus, weight, cdf, total, col, hgt, bbox: { x0, y0, x1, y1 }, mode, hasFace, note,
+           fcx: cx0, fcy: cy0, fr, faces: faces.length, people, dropped: subj.dropped };
+}
+
+// Connected regions of a mask (4-neighbour flood fill). Returns labels and per-region stats.
+function regions(mask, w, h, thr) {
+  const n = w * h, lab = new Int32Array(n), q = new Int32Array(n), out = [];
+  for (let s = 0; s < n; s++) {
+    if (lab[s] || mask[s] <= thr) continue;
+    const id = out.length + 1;
+    let qh = 0, qt = 0, area = 0, sx = 0, sy = 0, edge = false;
+    lab[s] = id; q[qt++] = s;
+    while (qh < qt) {
+      const i = q[qh++], x = i % w, y = (i - x) / w;
+      area++; sx += x; sy += y;
+      if (x === 0 || y === 0 || x === w - 1 || y === h - 1) edge = true;
+      if (x > 0 && !lab[i - 1] && mask[i - 1] > thr) { lab[i - 1] = id; q[qt++] = i - 1; }
+      if (x < w - 1 && !lab[i + 1] && mask[i + 1] > thr) { lab[i + 1] = id; q[qt++] = i + 1; }
+      if (y > 0 && !lab[i - w] && mask[i - w] > thr) { lab[i - w] = id; q[qt++] = i - w; }
+      if (y < h - 1 && !lab[i + w] && mask[i + w] > thr) { lab[i + w] = id; q[qt++] = i + w; }
+    }
+    out.push({ id, area, x: sx / area, y: sy / area, edge });
+  }
+  return { lab, list: out };
+}
+
+// The main subject, the way a viewer reads a photo: big and near the centre wins.
+// score = area x centre weight (1 at the centre, 0.55 at a corner). Keep every region scoring
+// at least 35% of the best (a couple or a group stays together); drop the rest, and drop
+// small regions cut off by the frame edge (a stranger's shoulder, a passer-by).
+function mainSubject(alpha, w, h) {
+  const { lab, list } = regions(alpha, w, h, 0.15);
+  if (!list.length) return null;
+  const hd = Math.hypot(w / 2, h / 2);
+  for (const r of list) r.score = r.area * (1 - 0.45 * Math.hypot(r.x - w / 2, r.y - h / 2) / hd);
+  const best = Math.max(...list.map(r => r.score)), big = Math.max(...list.map(r => r.area));
+  const kept = new Set();
+  let count = 0;
+  for (const r of list) {
+    if (r.area < w * h * 0.004) continue;                          // specks
+    if (r.score < best * 0.35) continue;                           // bystanders, background people
+    if (r.edge && r.area < big * 0.5 && r.score < best * 0.6) continue;  // cut off at the edge
+    kept.add(r.id);
+    if (r.area >= big * 0.2) count++;
+  }
+  if (!kept.size) return null;
+  const keep = new Uint8Array(w * h);
+  for (let i = 0; i < keep.length; i++) if (lab[i] && kept.has(lab[i])) keep[i] = 1;
+  // keep the soft matte edge next to kept regions (it sits just below the labelling threshold)
+  const near = boxBlur(Float32Array.from(keep), w, h, 2);
+  for (let i = 0; i < keep.length; i++) if (!keep[i] && near[i] > 0.02 && !lab[i]) keep[i] = 1;
+  // count only dropped regions big enough to be a person, not specks
+  const dropped = list.filter(r => !kept.has(r.id) && r.area >= w * h * 0.01).length;
+  return { keep, count, dropped };
+}
+
+// Faces inside the kept subject: each face-skin region big enough to be a real face
+// (at least 25% of the largest face), largest first.
+function findFaces(face, w, h, n) {
+  const { list } = regions(face, w, h, 0.5);
+  const real = list.filter(r => r.area > n * 0.0008);
+  if (!real.length) return [];
+  const top = Math.max(...real.map(r => r.area));
+  return real.filter(r => r.area >= top * 0.25)
+             .sort((a, b) => b.area - a.area)
+             .map(r => ({ x: r.x, y: r.y, r: Math.sqrt(r.area / Math.PI) }));
+}
+
+/* ---------- particles ---------- */
+function lowerBound(a, v) {
+  let lo = 0, hi = a.length - 1;
+  while (lo < hi) { const mid = (lo + hi) >> 1; if (a[mid] < v) lo = mid + 1; else hi = mid; }
+  return lo;
+}
+
+// Place particles by Floyd-Steinberg error diffusion over the importance map: points come out
+// evenly spaced in 2D (blue-noise-like), so there are no clumps and no holes in the face.
+function diffusePoints(weight, w, h, scale) {
+  const err = new Float32Array(w * 2 + 4);
+  let cur = 0;
+  const pts = [];
+  for (let y = 0; y < h; y++) {
+    const ltr = (y & 1) === 0;                       // serpentine scan avoids directional streaks
+    const rowA = cur * (w + 2), rowB = (1 - cur) * (w + 2);
+    for (let s = 0; s < w; s++) {
+      const x = ltr ? s : w - 1 - s, i = y * w + x;
+      const v = weight[i] * scale + err[rowA + x + 1];
+      err[rowA + x + 1] = 0;
+      const out = v >= 0.5 ? 1 : 0;
+      if (out) pts.push(i);
+      const e = v - out, dx = ltr ? 1 : -1;
+      err[rowA + x + 1 + dx] += e * 7 / 16;
+      err[rowB + x + 1 - dx] += e * 3 / 16;
+      err[rowB + x + 1] += e * 5 / 16;
+      err[rowB + x + 1 + dx] += e * 1 / 16;
+    }
+    cur = 1 - cur;
+  }
+  return pts;
+}
+
+function picks() {
+  if (!shape) { for (const p of P) p.pi = -1; return; }
+  const { cdf, total, weight, col, alpha, focus, w, h } = shape;
+  const pts = diffusePoints(weight, w, h, N / total);
+  for (let i = pts.length - 1; i > 0; i--) { const j = (Math.random() * (i + 1)) | 0; [pts[i], pts[j]] = [pts[j], pts[i]]; }
+  for (let k = 0; k < N; k++) {
+    const p = P[k];
+    // diffusion gives ~N points; any shortfall is topped up from the importance CDF
+    const idx = k < pts.length ? pts[k] : lowerBound(cdf, Math.random() * total);
+    p.pi = idx;
+    p.areaU = Math.sqrt(total / (N * Math.max(weight[idx], 1e-6)));   // spacing in analysis pixels
+    p.pa = Math.min(1, 0.2 + 0.8 * alpha[idx]);
+    const away = 1 - focus[idx];
+    p.drift = Math.min(1, 0.9 * away * away + 0.9 * (1 - alpha[idx]));   // face holds still, edges smoke
+    const j = rnd(-6, 6);
+    p.key = keyOf(col[idx * 3] + j, col[idx * 3 + 1] + j, col[idx * 3 + 2] + j);
+    p.keyMid = keyOf((col[idx * 3] + SILVER[0]) / 2, (col[idx * 3 + 1] + SILVER[1]) / 2, (col[idx * 3 + 2] + SILVER[2]) / 2);
+    // Staging: a coherent noise field plus an ordering rule decides when each particle moves.
+    const px = idx % w, py = (idx - px) / w;
+    const nzv = 0.5 + 0.5 * perlin(px * 0.035, py * 0.035);
+    const fo = focus[idx];
+    p.dIn = Math.min(1, 0.5 * fo + 0.35 * nzv + 0.15 * Math.random());                           // edges condense first, the face resolves last
+    p.dOut = Math.min(1, 0.35 * (1 - fo) + 0.3 * (1 - py / h) + 0.25 * nzv + 0.1 * Math.random()); // top and edges dissolve first, the face lingers
+  }
+}
+
+// Whatever is on screen becomes free smoke where it is; then the (new) portrait condenses.
+function restartFromSmoke() {
+  for (const p of P) { p.fx = p.x; p.fy = p.y; p.fvx = p.fvy = 0; p.e = 0; }
+  G = 0; dir = 1; hold = 0;
+}
+function startDissolve() {
+  for (const p of P) { p.fx = p.x; p.fy = p.y; p.fvx = p.fvy = 0; }   // smoke leaves from the portrait itself
+  dir = -1; hold = 0;
+}
+
+function layout() {
+  if (!shape) return;
+  const { w, hgt, bbox } = shape;
+  const bw = bbox.x1 - bbox.x0 + 1, bh = bbox.y1 - bbox.y0 + 1;
+  const dw = Math.min(stage.w * 0.6, stage.h * 0.8 * (bw / bh));
+  const cell = dw / bw;
+  const depth = dw * 0.25;
+  const bcx = (bbox.x0 + bbox.x1 + 1) / 2, bcy = (bbox.y0 + bbox.y1 + 1) / 2;
+  for (const p of P) {
+    if (p.pi < 0) continue;
+    const px = p.pi % w, py = (p.pi - px) / w;
+    const spread = Math.min(p.areaU, 3) * 0.5;    // small jitter keeps the even spacing
+    p.lx = (px + 0.5 + p.jx * spread - bcx) * cell;
+    p.ly = (py + 0.5 + p.jy * spread - bcy) * cell;
+    p.lz = (hgt[p.pi] - 0.5) * depth;
+    p.ps = Math.min(18, Math.max(1.2, p.areaU * cell * 1.6));   // each dot covers its own area, slight overlap
+  }
+  // Paint coarse to fine (as in Hertzmann's layered painting): big dots first, detail dots on top,
+  // so eyes, mouth and edges are never covered by a large skin dot.
+  P.sort((a, b) => b.ps - a.ps);
+  shape.dw = dw; shape.dh = dw * bh / bw; shape.cell = cell;
+  shape.faceX = stage.cx + (shape.fcx - bcx) * cell;   // where the halo goes
+  shape.faceY = stage.cy + (shape.fcy - bcy) * cell;
+  shape.faceR = shape.fr * cell;
+}
+
+function rebuildParticles() {
+  while (P.length < N) P.push(newParticle());
+  P.length = N;
+  picks();
+  layout();
+}
+
+/* ---------- Art Nouveau setting, full screen ----------
+   Built from the devices of Mucha's poster layouts: a halo disk behind the head, an arch
+   around the figure, a border that is part of the composition, and whiplash (S-curve) stems
+   with leaves that end in a coil. Silver line work on charcoal; red only as small accents. */
+const SIL = a => `rgba(197,203,211,${a})`;
+const RED = '#E53A2F';
+function concaveRect(f, x0, y0, x1, y1, c) {      // rectangle with scooped corners
+  f.beginPath();
+  f.moveTo(x0 + c, y0); f.lineTo(x1 - c, y0);
+  f.arc(x1, y0, c, Math.PI, Math.PI / 2, true);  f.lineTo(x1, y1 - c);
+  f.arc(x1, y1, c, 1.5 * Math.PI, Math.PI, true); f.lineTo(x0 + c, y1);
+  f.arc(x0, y1, c, 0, 1.5 * Math.PI, true);       f.lineTo(x0, y0 + c);
+  f.arc(x0, y0, c, Math.PI / 2, 0, true);
+  f.closePath();
+}
+function leaf(f, x, y, ang, len) {
+  f.save(); f.translate(x, y); f.rotate(ang);
+  f.beginPath();
+  f.moveTo(0, 0); f.quadraticCurveTo(len * 0.5, -len * 0.34, len, 0); f.quadraticCurveTo(len * 0.5, len * 0.34, 0, 0);
+  f.moveTo(len * 0.15, 0); f.lineTo(len * 0.8, 0);
+  f.stroke(); f.restore();
+}
+// A whiplash stem rising from the bottom, swaying inward, ending in a coil (with a red berry).
+function stem(f, x0, y0, y1, side, amp, waves, a, berry) {
+  const pts = [];
+  for (let i = 0; i <= 120; i++) {
+    const t = i / 120;
+    pts.push([x0 + side * amp * Math.sin(t * Math.PI * waves) * (0.4 + 0.6 * t), y0 + (y1 - y0) * t]);
+  }
+  f.strokeStyle = SIL(a); f.lineWidth = 1.1;
+  f.beginPath(); f.moveTo(pts[0][0], pts[0][1]);
+  for (const p of pts) f.lineTo(p[0], p[1]);
+  // the coil: a spiral that tightens, continuing the stem's direction
+  const [ex, ey] = pts[120], r0 = Math.max(10, amp * 0.42);
+  const cx = ex + side * r0, cy = ey;
+  for (let k = 0; k <= 80; k++) {
+    // starts at the stem's tip moving upward, curls over toward the inside, tightening
+    const u = k / 80, phi = side > 0 ? Math.PI + u * Math.PI * 2.6 : -u * Math.PI * 2.6, r = r0 * (1 - 0.72 * u);
+    f.lineTo(cx + Math.cos(phi) * r, cy + Math.sin(phi) * r);
+  }
+  f.stroke();
+  // leaves in pairs along the stem, leaning upward
+  f.strokeStyle = SIL(a * 0.85); f.lineWidth = 0.9;
+  for (let i = 14; i < 112; i += 19) {
+    const [px, py] = pts[i], [qx, qy] = pts[i + 2];
+    const dirA = Math.atan2(qy - py, qx - px), L = 14 + amp * 0.22;
+    leaf(f, px, py, dirA - 0.75, L);
+    leaf(f, px, py, dirA + 0.75, L * 0.85);
+  }
+  if (berry) { f.fillStyle = RED; f.beginPath(); f.arc(cx, cy, 3, 0, Math.PI * 2); f.fill(); }
+}
+function halo(f, x, y, R, accent) {
+  f.fillStyle = SIL(0.04); f.beginPath(); f.arc(x, y, R, 0, Math.PI * 2); f.fill();
+  const ring = (r, a, lw) => { f.strokeStyle = SIL(a); f.lineWidth = lw; f.beginPath(); f.arc(x, y, r, 0, Math.PI * 2); f.stroke(); };
+  ring(R, 0.42, 1.3); ring(R * 0.955, 0.2, 0.8); ring(R * 0.79, 0.3, 1);
+  f.strokeStyle = SIL(0.14); f.lineWidth = 0.8; f.beginPath();      // mosaic band
+  for (let a = 0; a < 360; a += 4) {
+    const t = a * Math.PI / 180, c = Math.cos(t), s = Math.sin(t);
+    f.moveTo(x + c * R * 0.8, y + s * R * 0.8); f.lineTo(x + c * R * 0.945, y + s * R * 0.945);
+  }
+  f.stroke();
+  f.strokeStyle = SIL(0.32); f.lineWidth = 0.9;
+  for (let a = 0; a < 360; a += 20) {
+    const t = a * Math.PI / 180, r = Math.max(2.5, R * 0.022);
+    f.fillStyle = '#222326';
+    f.beginPath(); f.arc(x + Math.cos(t) * R * 0.872, y + Math.sin(t) * R * 0.872, r, 0, Math.PI * 2); f.fill(); f.stroke();
+  }
+  if (accent) {                                                       // red accent (only when no arch keystone)
+    f.strokeStyle = RED; f.lineWidth = 2;
+    f.beginPath(); f.arc(x, y, R, -Math.PI / 2 - 0.16, -Math.PI / 2 + 0.16); f.stroke();
+  }
+}
+function buildFrame() {
+  frameCv = document.createElement('canvas');
+  frameCv.width = W * DPR; frameCv.height = H * DPR;
+  const f = frameCv.getContext('2d');
+  f.setTransform(DPR, 0, 0, DPR, 0, 0);
+  f.lineCap = 'round'; f.lineJoin = 'round';
+  const m = Math.max(14, Math.min(W, H) * 0.025);
+
+  // border: two rules with scooped corners, a small ring at each corner
+  f.strokeStyle = SIL(0.34); f.lineWidth = 1.2; concaveRect(f, m, m, W - m, H - m, 26); f.stroke();
+  f.strokeStyle = SIL(0.16); f.lineWidth = 0.8; concaveRect(f, m + 7, m + 7, W - m - 7, H - m - 7, 19); f.stroke();
+  f.strokeStyle = SIL(0.34); f.lineWidth = 1;
+  for (const [x, y] of [[m, m], [W - m, m], [m, H - m], [W - m, H - m]]) { f.beginPath(); f.arc(x, y, 5, 0, Math.PI * 2); f.stroke(); }
+
+  const side = Math.min(90, W * 0.07), amp = Math.min(60, W * 0.045);
+  // whiplash stems climbing the sides; skipped where they would run into the content
+  const stems = clearX => {
+    if (clearX !== undefined && clearX < m + side * 1.15 + amp + 12) return;
+    stem(f, m + side * 0.55, H - m - 8, H * 0.3, 1, amp, 2.3, 0.3, true);
+    stem(f, W - m - side * 0.55, H - m - 8, H * 0.3, -1, amp, 2.3, 0.3, true);
+    stem(f, m + side * 1.15, H - m - 8, H * 0.52, 1, amp * 0.7, 1.7, 0.16, false);
+    stem(f, W - m - side * 1.15, H - m - 8, H * 0.52, -1, amp * 0.7, 1.7, 0.16, false);
+  };
+
+  if (!shape) {
+    // Welcome: the arch is drawn around the card itself, so nothing sits behind the card.
+    // Card shape (CSS): half-ellipse top, rx = width/2, ry = 110px.
+    const r = emptyEl.getBoundingClientRect();
+    if (!r.width) { stems(); return; }
+    const cx = r.left + r.width / 2, ryC = Math.min(110, r.height / 2);
+    const arch = (g, a, lw) => {
+      const rx = r.width / 2 + g, ry = ryC + g, x0 = cx - rx, x1 = cx + rx, yT = r.top - g, yB = r.bottom + g;
+      f.strokeStyle = SIL(a); f.lineWidth = lw;
+      f.beginPath(); f.moveTo(x0, yB); f.lineTo(x0, yT + ry);
+      f.ellipse(cx, yT + ry, rx, ry, 0, Math.PI, 2 * Math.PI);
+      f.lineTo(x1, yB); f.stroke();
+    };
+    arch(12, 0.5, 1.2); arch(22, 0.2, 0.8);
+    const bx0 = cx - r.width / 2 - 44, bx1 = cx + r.width / 2 + 44, yb = r.bottom + 22;
+    f.strokeStyle = SIL(0.4); f.lineWidth = 1;
+    f.beginPath(); f.moveTo(bx0, yb); f.lineTo(bx1, yb); f.stroke();
+    f.fillStyle = RED; f.beginPath(); f.arc(cx, r.top - 22, 4, 0, Math.PI * 2); f.fill();
+    f.strokeStyle = SIL(0.4); f.lineWidth = 0.9; f.beginPath(); f.arc(cx, r.top - 22, 9, 0, Math.PI * 2); f.stroke();
+    stems(r.left - 30);
+    return;
+  }
+
+  // portrait: halo behind the face
+  let hx = shape.faceX, hy = shape.faceY;
+  let R = shape.hasFace ? shape.faceR * 2.7 : Math.max(shape.dw, shape.dh) * 0.42;
+  R = Math.max(50, Math.min(R, Math.min(W, H) * 0.32));
+  halo(f, hx, hy, R, false);
+  stems(stage.cx - Math.max(shape.dw / 2 + 46, R + 26) - 16);   // only where they clear the arch
+
+  // arch around the figure, its dome clearing the halo
+  const pad = 46;
+  const fw = Math.min(W / 2 - m - side * 1.6, Math.max(shape.dw / 2 + pad, R + 26));
+  const bottom = Math.min(stage.bottom - 20, stage.cy + shape.dh / 2 + pad * 0.5);
+  const top = Math.max(stage.top + 8, Math.min(stage.cy - shape.dh / 2 - pad, hy - R - 22));
+  const cx = stage.cx;
+  const arch = (inset, a, lw) => {
+    f.strokeStyle = SIL(a); f.lineWidth = lw;
+    f.beginPath();
+    f.moveTo(cx - fw + inset, bottom); f.lineTo(cx - fw + inset, top + fw);
+    f.arc(cx, top + fw, fw - inset, Math.PI, 2 * Math.PI);
+    f.lineTo(cx + fw - inset, bottom);
+    f.stroke();
+  };
+  arch(0, 0.5, 1.3); arch(9, 0.2, 0.8);
+  // plinth: a band with a flowing wave between two rules
+  const bx0 = cx - fw - 34, bx1 = cx + fw + 34;
+  f.strokeStyle = SIL(0.4); f.lineWidth = 1;
+  f.beginPath(); f.moveTo(bx0, bottom); f.lineTo(bx1, bottom); f.moveTo(bx0 + 10, bottom + 16); f.lineTo(bx1 - 10, bottom + 16); f.stroke();
+  f.strokeStyle = SIL(0.25); f.beginPath();
+  for (let x = bx0 + 14; x <= bx1 - 14; x += 2) {
+    const y = bottom + 8 + Math.sin((x - bx0) / 16) * 4;
+    if (x === bx0 + 14) f.moveTo(x, y); else f.lineTo(x, y);
+  }
+  f.stroke();
+  // keystone sun
+  f.fillStyle = RED; f.beginPath(); f.arc(cx, top, 4, 0, Math.PI * 2); f.fill();
+  f.strokeStyle = SIL(0.4); f.lineWidth = 0.9; f.beginPath(); f.arc(cx, top, 9, 0, Math.PI * 2); f.stroke();
+}
+
+/* ---------- loading a source ---------- */
+let busy = false;
+let toastTimer = 0;
+function toast(msg, ms = 4000) {
+  toastEl.textContent = msg;
+  toastEl.classList.add('show');
+  clearTimeout(toastTimer);
+  if (ms) toastTimer = setTimeout(() => toastEl.classList.remove('show'), ms);
+}
+async function useSource(src, usePerson) {
+  if (busy || exporting) return;
+  busy = true; syncButtons();
+  toast(usePerson ? 'Finding the person and removing the background…' : 'Preparing shape…', 0);
+  try {
+    await new Promise(r => setTimeout(r, 30));          // let the message paint first
+    const s = await analyse(src, usePerson);
+    if (!s) { toast('No clear subject found. Try a photo where the person stands out from the background.', 6000); return; }
+    shape = s;
+    picks(); layout(); buildFrame();
+    restartFromSmoke();
+    emptyEl.hidden = true; barEl.hidden = false; wake();
+    const extra = s.dropped ? ' Background people left out.' : '';
+    toast(s.mode === 'person'
+      ? (s.faces > 1 ? `Background removed · ${s.faces} faces in focus.`
+         : s.hasFace ? 'Background removed · face in focus.'
+         : 'Background removed · no face found.') + extra
+      : (s.note || 'Shape ready.') + extra, 5000);
+  } catch (err) {
+    console.error(err);
+    toast('Something went wrong reading that image.', 6000);
+  } finally {
+    busy = false; syncButtons();
+  }
+}
+
+function loadFile(f) {
+  const img = new Image(), url = URL.createObjectURL(f);
+  img.onload = async () => { await useSource(img, true); URL.revokeObjectURL(url); };
+  img.onerror = () => { URL.revokeObjectURL(url); toast('Could not read that file. Try a JPG, PNG or WebP photo.', 6000); };
+  img.src = url;
+}
+
+function makeDemo() {
+  const c = document.createElement('canvas');
+  c.width = 600; c.height = 520;
+  const g = c.getContext('2d');
+  g.fillStyle = '#E9E6DF'; g.fillRect(0, 0, 600, 520);
+  g.fillStyle = '#E53A2F';
+  g.beginPath();
+  for (let t = 0; t <= Math.PI * 2 + 0.01; t += 0.02) {
+    const x = 16 * Math.pow(Math.sin(t), 3);
+    const y = -(13 * Math.cos(t) - 5 * Math.cos(2 * t) - 2 * Math.cos(3 * t) - Math.cos(4 * t));
+    if (t === 0) g.moveTo(300 + x * 13, 240 + y * 13); else g.lineTo(300 + x * 13, 240 + y * 13);
+  }
+  g.fill();
+  return c;
+}
+
+/* ---------- animation ----------
+   One global progress G (0 = smoke, 1 = portrait). Each particle runs its own window inside G,
+   offset by its delay (dIn while forming, dOut while dissolving), the way noise-threshold
+   dissolve effects stage their particles. A free particle rides the curl-noise flow; what is
+   drawn is an eased blend between that free smoke position and its place in the portrait. */
+const easeInOut = t => (t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2);
+// While exporting, `seq` plays one fixed cycle: smoke -> portrait -> short hold -> smoke.
+let seq = null;
+function step(dt) {
+  T += dt;
+  const auto = !!seq || autoIn.checked;
+  if (seq && seq.pre > 0) seq.pre -= dt;
+  else if (dir > 0) {
+    G = Math.min(1, G + dt / FORM_S);
+    if (G >= 1 && (hold += dt) > (seq ? seq.hold : HOLD_PORTRAIT) && auto && shape) startDissolve();
+  } else {
+    G = Math.max(0, G - dt / DISS_S);
+    if (G <= 0 && (hold += dt) > (seq ? 0.6 : HOLD_SMOKE) && auto && shape) {
+      if (seq) seq.done = true; else { dir = 1; hold = 0; }
+    }
+  }
+  const Gs = shape ? G : 0;
+
+  // Longer trails while it is smoke, crisp while it is a portrait.
+  ctx.globalCompositeOperation = 'source-over';
+  ctx.fillStyle = `rgba(34,35,38,${(0.22 + 0.28 * Gs).toFixed(3)})`;
+  // Smoke density is scaled by particle count per screen area, so a big screen with many
+  // particles does not turn into a solid grey blanket. Quieter still behind the welcome card.
+  const smokeA = Math.min(0.045, 0.045 * 9000 / Math.max(1, P.length) * (W * H) / 1e6) * (shape ? 1 : 0.6);
+  ctx.fillRect(0, 0, W, H);
+  if (frameCv) {
+    ctx.save(); ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.globalAlpha = 0.5 + 0.5 * Gs;
+    ctx.drawImage(frameCv, 0, 0);
+    ctx.restore();
+  }
+
+  const rot = rotateIn.checked ? Math.sin(T * 0.3) * 0.2 * Gs : 0;
+  const ca = Math.cos(rot), sa = Math.sin(rot);
+  const FOC = shape ? shape.dw * 2.4 : 1000;
+  const paint = colorsIn.checked;
+  const tN = T * 0.15;
+  // Time-based: k = how many 60 fps frames this frame stands for (same speed on any machine).
+  const k = Math.min(4, dt * 60);
+  const dFree = Math.pow(0.96, k), follow = 1 - Math.pow(0.85, k);
+  const lo = 1 - WINDOW;
+  buildFlow(tN);
+
+  for (const p of P) {
+    // this particle's own progress inside G
+    let goal = 0;
+    if (shape && p.pi >= 0) {
+      const d = dir > 0 ? p.dIn : p.dOut;
+      goal = Math.min(1, Math.max(0, (Gs - d * lo) / WINDOW));
+    }
+    p.e += (goal - p.e) * follow;
+    const E = easeInOut(p.e);
+
+    // free smoke position (skipped once a particle has settled into the portrait)
+    if (p.e < 0.999 || dir < 0) {
+      const c = flowAt(p.fx, p.fy);
+      p.fvx = p.fvx * dFree + c.x * 0.12 * k;
+      p.fvy = p.fvy * dFree + (c.y * 0.12 - 0.02) * k;    // buoyancy: smoke rises
+      p.fx += p.fvx * k; p.fy += p.fvy * k;
+      if (p.e < 0.02) {
+        if (p.fx < -30) p.fx = W + 30; else if (p.fx > W + 30) p.fx = -30;
+        if (p.fy < -30) p.fy = H + 30; else if (p.fy > H + 30) p.fy = -30;
+      }
+    }
+
+    let x = p.fx, y = p.fy, s = p.smokeS, a = smokeA, key = SILVER_K;   // faint puffs: wisps, not a white mass
+    if (E > 0.001) {
+      const xr = p.lx * ca + p.lz * sa, zr = -p.lx * sa + p.lz * ca;
+      const f = FOC / (FOC + zr);
+      let tx = stage.cx + xr * f, ty = stage.cy + p.ly * f;
+      if (p.drift > 0.15) {                         // the portrait's edges keep breathing smoke
+        const c = flowAt(tx, ty);
+        tx += c.x * 7 * p.drift; ty += c.y * 7 * p.drift - 3 * p.drift;
+      }
+      x += (tx - x) * E; y += (ty - y) * E;
+      s += (p.ps * f - s) * E;
+      a += (p.pa - a) * E;
+      if (paint) key = E > 0.7 ? p.key : E > 0.35 ? p.keyMid : SILVER_K;   // silver smoke warms into colour
+    }
+    p.x = x; p.y = y;
+    ctx.globalAlpha = a > 1 ? 1 : a;
+    ctx.drawImage(spriteFor(key), x - s / 2, y - s / 2, s, s);
+  }
+  ctx.globalAlpha = 1;
+}
+
+let last = performance.now();
+let offline = false;          // true while a GIF is rendered frame by frame
+function frame(now) {
+  if (!offline) step(Math.min(0.067, (now - last) / 1000));   // up to 4 frames' worth on slow machines
+  last = now;
+  if (exporting === 'video' && rec) {
+    if (seq && seq.done) rec.stop();
+    else recLabel.textContent = `● Recording ${Math.floor((now - recStart) / 1000)} s`;
+  }
+  const want = dir > 0 ? 'Scatter' : 'Form';
+  if (toggleBtn.textContent !== want) toggleBtn.textContent = want;
+  requestAnimationFrame(frame);
+}
+
+/* ---------- saving: image, GIF, video ---------- */
+let exporting = null, rec = null, recStart = 0, cancelled = false;
+
+function download(blob, name) {
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob); a.download = name;
+  document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 4000);
+}
+// Fresh start for a recording: everything is smoke, then one cycle plays.
+function scatterAll() {
+  for (const p of P) { p.x = p.fx = Math.random() * W; p.y = p.fy = Math.random() * H; p.fvx = p.fvy = 0; p.e = 0; }
+  G = 0; dir = 1; hold = 0;
+  ctx.fillStyle = '#222326'; ctx.fillRect(0, 0, W, H);
+}
+function syncButtons() {
+  const ex = !!exporting;
+  pickBtn.disabled = demoBtn.disabled = newBtn.disabled = busy || ex;
+  toggleBtn.disabled = savePngBtn.disabled = countIn.disabled = busy || ex;
+  for (const b of [savePngBtn, saveGifBtn, saveVidBtn]) b.hidden = ex;
+  recLabel.hidden = cancelBtn.hidden = !ex;
+}
+function endExport() {
+  exporting = null; rec = null; seq = null; offline = false; last = performance.now();
+  syncButtons(); wake();
+}
+
+// Image: always the formed portrait, even if you click while it is still smoke.
+function savePng() {
+  if (!shape || exporting) return;
+  if (G < 1 || dir < 0) {
+    for (const p of P) p.e = 1;
+    G = 1; dir = 1;
+  }
+  hold = 0;
+  for (let i = 0; i < 12; i++) step(1 / 30);       // settle and clear old trails
+  cv.toBlob(b => { download(b, 'smoke-portrait.png'); toast('Saved smoke-portrait.png'); }, 'image/png');
+}
+
+// GIF: rendered off the clock (fixed 12 fps) so it is smooth on any machine, then encoded.
+async function saveGif() {
+  if (!shape || exporting) return;
+  exporting = 'gif'; cancelled = false; syncButtons();
+  recLabel.textContent = 'Making GIF…';
+  let enc;
+  try { await loadScript('lib/gifenc.js'); enc = self.GifEnc; }   // gifenc 1.0.3, MIT
+  catch { toast('Could not load the GIF encoder (lib/gifenc.js is missing).', 6000); endExport(); return; }
+  const { GIFEncoder, quantize, applyPalette } = enc;
+  const gw = Math.min(480, W) & ~1, gh = Math.round(gw * H / W) & ~1;
+  const oc = document.createElement('canvas'); oc.width = gw; oc.height = gh;
+  const og = oc.getContext('2d', { willReadFrequently: true });
+  const gif = GIFEncoder();
+  const fps = 12, est = (0.5 + FORM_S + 1.5 + DISS_S + 0.6) * fps;
+  offline = true; seq = { pre: 0.5, hold: 1.5, done: false }; scatterAll();
+  let i = 0;
+  while (!seq.done && !cancelled && i < 300) {
+    step(1 / 24); step(1 / 24);                     // two physics steps per GIF frame
+    og.drawImage(cv, 0, 0, gw, gh);
+    const px = og.getImageData(0, 0, gw, gh).data;
+    const palette = quantize(px, 128);
+    gif.writeFrame(applyPalette(px, palette), gw, gh, { palette, delay: Math.round(1000 / fps) });
+    if (++i % 3 === 0) {
+      recLabel.textContent = `Making GIF ${Math.min(99, Math.round(100 * i / est))}%`;
+      await new Promise(r => setTimeout(r, 0));     // keep the page responsive
+    }
+  }
+  if (!cancelled) {
+    gif.finish();
+    const blob = new Blob([gif.bytes()], { type: 'image/gif' });
+    download(blob, 'smoke-portrait.gif');
+    toast(`Saved smoke-portrait.gif (${(blob.size / 1048576).toFixed(1)} MB, ${gw}×${gh}).`);
+  }
+  endExport();
+}
+
+// Video: records the canvas in real time while one cycle plays. MP4 where the browser can
+// write it (Chrome, Edge, Safari), WebM otherwise (Firefox).
+function pickMime() {
+  for (const m of ['video/mp4;codecs=avc1.42E01E', 'video/mp4;codecs=avc1', 'video/mp4',
+                   'video/webm;codecs=vp9', 'video/webm;codecs=vp8', 'video/webm'])
+    if (MediaRecorder.isTypeSupported(m)) return m;
+  return '';
+}
+function saveVideo() {
+  if (!shape || exporting) return;
+  if (!window.MediaRecorder || !cv.captureStream) { toast('This browser cannot record video. Try Save GIF instead.', 6000); return; }
+  const mime = pickMime();
+  const stream = cv.captureStream(30);
+  let r;
+  try { r = new MediaRecorder(stream, mime ? { mimeType: mime, videoBitsPerSecond: 8e6 } : {}); }
+  catch { stream.getTracks().forEach(t => t.stop()); toast('This browser cannot record video. Try Save GIF instead.', 6000); return; }
+  const chunks = [];
+  r.ondataavailable = e => { if (e.data.size) chunks.push(e.data); };
+  r.onstop = () => {
+    stream.getTracks().forEach(t => t.stop());
+    if (!cancelled && chunks.length) {
+      const type = r.mimeType || mime || 'video/webm', ext = type.includes('mp4') ? 'mp4' : 'webm';
+      const blob = new Blob(chunks, { type });
+      download(blob, 'smoke-portrait.' + ext);
+      toast(`Saved smoke-portrait.${ext} (${(blob.size / 1048576).toFixed(1)} MB).`);
+    }
+    endExport();
+  };
+  exporting = 'video'; cancelled = false; rec = r; syncButtons();
+  seq = { pre: 0.8, hold: 2.5, done: false }; scatterAll();
+  recStart = performance.now(); recLabel.textContent = '● Recording 0 s';
+  r.start(500);
+}
+function cancelExport() {
+  cancelled = true;
+  if (exporting === 'video' && rec) rec.stop();      // GIF loop sees the flag itself
+  toast('Cancelled.');
+}
+
+/* ---------- controls ---------- */
+// Toolbar hides after the mouse rests (like a video player) so the artwork has the full screen.
+// It stays while the pointer is on it, while it has keyboard focus, while settings are open,
+// and while something is being saved. Any movement, tap or key brings it back.
+let idleTimer = 0;
+function wake() {
+  barEl.classList.remove('idle'); document.body.classList.remove('idle');
+  clearTimeout(idleTimer);
+  idleTimer = setTimeout(sleep, 2500);
+}
+function sleep() {
+  const ae = document.activeElement;
+  const keyboardFocus = barEl.contains(ae) && ae.matches(':focus-visible');
+  if (barEl.hidden || exporting || !settingsEl.hidden || barEl.matches(':hover') || keyboardFocus) { idleTimer = setTimeout(sleep, 2500); return; }
+  barEl.classList.add('idle'); document.body.classList.add('idle');
+}
+for (const ev of ['pointermove', 'pointerdown', 'keydown', 'wheel']) window.addEventListener(ev, wake, { passive: true });
+
+function closeSettings() { settingsEl.hidden = true; gearBtn.setAttribute('aria-expanded', 'false'); }
+gearBtn.onclick = () => {
+  const open = settingsEl.hidden;
+  settingsEl.hidden = !open; gearBtn.setAttribute('aria-expanded', String(open));
+};
+window.addEventListener('keydown', e => { if (e.key === 'Escape' && !settingsEl.hidden) { closeSettings(); gearBtn.focus(); } });
+window.addEventListener('pointerdown', e => { if (!settingsEl.hidden && !settingsEl.contains(e.target) && e.target !== gearBtn) closeSettings(); });
+
+pickBtn.onclick = newBtn.onclick = () => fileIn.click();
+fileIn.onchange = e => { const f = e.target.files[0]; if (f) loadFile(f); fileIn.value = ''; };
+// Drag and drop, with a visible drop target while a file is over the page.
+let dragDepth = 0;
+const isFileDrag = e => e.dataTransfer && [...e.dataTransfer.types].includes('Files');
+window.addEventListener('dragenter', e => { if (isFileDrag(e) && !busy && !exporting) { dragDepth++; document.body.classList.add('dragging'); } });
+window.addEventListener('dragleave', () => { if (dragDepth && --dragDepth === 0) document.body.classList.remove('dragging'); });
+window.addEventListener('dragover', e => e.preventDefault());
+window.addEventListener('drop', e => {
+  e.preventDefault();
+  dragDepth = 0; document.body.classList.remove('dragging');
+  if (busy || exporting) return;
+  const f = e.dataTransfer.files[0];
+  if (f && f.type.startsWith('image/')) loadFile(f);
+  else if (f) toast('That is not an image. Drop a JPG, PNG or WebP photo.', 5000);
+});
+
+// Reduced motion: the portrait forms once and stays, instead of cycling.
+if (matchMedia('(prefers-reduced-motion: reduce)').matches) autoIn.checked = false;
+demoBtn.onclick = () => useSource(makeDemo(), false);
+toggleBtn.onclick = () => { if (dir > 0) startDissolve(); else if (shape) { dir = 1; hold = 0; } };
+savePngBtn.onclick = savePng;
+saveGifBtn.onclick = saveGif;
+saveVidBtn.onclick = saveVideo;
+cancelBtn.onclick = cancelExport;
+countIn.oninput = () => { N = +countIn.value; countVal.textContent = N; rebuildParticles(); };
+
+// Keep everything on the device after the first visit to the hosted page (see sw.js).
+// Not available (or needed) for a page opened from disk.
+if (/^https?:$/.test(location.protocol)) {      // installable app (a page opened from disk cannot use a manifest)
+  const ml = document.createElement('link'); ml.rel = 'manifest'; ml.href = 'manifest.webmanifest'; document.head.appendChild(ml);
+}
+if ('serviceWorker' in navigator && /^https?:$/.test(location.protocol)) {
+  window.addEventListener('load', () => navigator.serviceWorker.register('sw.js').catch(err => console.warn('Offline cache unavailable:', err)));
+}
+
+N = +countIn.value;
+rebuildParticles();
+buildFrame();
+syncButtons();
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
