@@ -10,7 +10,7 @@
       content="default-src 'self'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data:; media-src 'self' blob:; connect-src 'self' blob: data:; worker-src 'self' blob:; object-src 'none'; base-uri 'none'">
 <title>Smoke Portrait</title>
 <meta name="description" content="Turn a photo of a person into an animated portrait that condenses out of smoke. Runs offline; photos never leave your device.">
-<meta name="theme-color" content="#222326">
+<meta name="theme-color" content="#181514">
 <meta name="color-scheme" content="dark">
 <link rel="icon" href="icon.svg" type="image/svg+xml">
 <!-- Link previews (WhatsApp, Facebook, Messenger, LinkedIn, X...). Previews need absolute URLs;
@@ -32,7 +32,7 @@
 <meta name="twitter:image" content="https://particles-3dportrait.vercel.app/og-image.jpg">
 <style>
   /* 60-30-10 palette: charcoal (60%), moonlit silver (30%), signal red (10%) */
-  :root{--charcoal:#222326;--panel:#2A2C30;--silver:#C5CBD3;--silver-dim:#8E96A3;--line:#4A4E57;--red:#E53A2F;--red-hi:#F04A3E}
+  :root{--charcoal:#181514;--panel:#2A2522;--silver:#C5CBD3;--silver-dim:#8E96A3;--line:#4F4744;--red:#E53A2F;--red-hi:#F04A3E}
   html,body{margin:0;height:100%;background:var(--charcoal);overflow:hidden;font-family:system-ui,-apple-system,"Segoe UI",sans-serif;color:var(--silver)}
   body.idle{cursor:none}
   canvas{display:block;width:100vw;height:100vh;touch-action:none}   /* a finger drag stirs the smoke instead of scrolling */
@@ -48,11 +48,11 @@
 
   /* Welcome: one clear action, shown until there is a portrait */
   #empty{position:fixed;left:50%;top:50%;transform:translate(-50%,-50%);width:min(380px,84vw);box-sizing:border-box;text-align:center;
-         padding:46px 30px 26px;border-radius:50% 50% 16px 16px / 110px 110px 16px 16px;background:rgba(34,35,38,.94)}
+         padding:46px 30px 26px;border-radius:50% 50% 16px 16px / 110px 110px 16px 16px;background:rgba(30,26,25,.94)}
   /* the canvas draws an arch around this card (see buildFrame), so it must keep this exact shape */
   body.dragging #empty{border-color:var(--red)}
   body.dragging::after{content:"Drop the photo";position:fixed;inset:12px;border:2px dashed var(--red);border-radius:18px;display:grid;place-items:center;
-                       font:italic 28px Georgia,serif;color:#fff;background:rgba(34,35,38,.6);pointer-events:none;z-index:30}
+                       font:italic 28px Georgia,serif;color:#fff;background:rgba(24,21,20,.6);pointer-events:none;z-index:30}
   #empty h1{margin:0 0 10px;font-family:Georgia,"Times New Roman",serif;font-style:italic;font-weight:400;font-size:32px;letter-spacing:.01em}
   #empty h1 span{color:var(--red)}
   #empty .lead{margin:0 0 22px;font-size:15px;line-height:1.5}
@@ -149,7 +149,7 @@ let shape = null;
 let T = 0;
 let G = 0, dir = 1, hold = 0;      // G: 0 = all smoke, 1 = full portrait; dir: +1 forming, -1 dissolving
 const FORM_S = 3.5, DISS_S = 3.0;  // seconds to condense / to dissolve
-const HOLD_PORTRAIT = 8, HOLD_SMOKE = 2.5, WINDOW = 0.4;
+const HOLD_PORTRAIT = 4, HOLD_SMOKE = 2.5, WINDOW = 0.4;
 let frameCv = null;
 
 /* ---------- layout ---------- */
@@ -887,7 +887,7 @@ function halo(f, x, y, R, accent) {
   f.strokeStyle = SIL(0.32); f.lineWidth = 0.9;
   for (let a = 0; a < 360; a += 20) {
     const t = a * Math.PI / 180, r = Math.max(2.5, R * 0.022);
-    f.fillStyle = '#222326';
+    f.fillStyle = '#2A2522';
     f.beginPath(); f.arc(x + Math.cos(t) * R * 0.872, y + Math.sin(t) * R * 0.872, r, 0, Math.PI * 2); f.fill(); f.stroke();
   }
   if (accent) {                                                       // red accent (only when no arch keystone)
@@ -895,7 +895,37 @@ function halo(f, x, y, R, accent) {
     f.beginPath(); f.arc(x, y, R, -Math.PI / 2 - 0.16, -Math.PI / 2 + 0.16); f.stroke();
   }
 }
+/* ---------- backdrop: a lit, warm charcoal ----------
+   Painted the way portrait backdrops are lit: a soft glow behind the head that falls off into a
+   dark vignette, so the eye goes to the face. The charcoal leans warm (low-saturation umber):
+   skin is warm, and a cool grey behind it makes faces look grey and the cut-out look pasted on.
+   The silver line work stays cool, so it reads as moonlight against it; red stays the accent.
+   Fine grain dithers the gradient so dark tones do not band into visible rings. */
+const BG = { glow: [66, 58, 54], mid: [38, 34, 32], base: [24, 21, 20], edge: [13, 12, 11] };
+let bgCv = null;
+function buildBackdrop(gx, gy) {
+  bgCv = document.createElement('canvas');
+  bgCv.width = Math.round(W * DPR); bgCv.height = Math.round(H * DPR);
+  const b = bgCv.getContext('2d');
+  b.setTransform(DPR, 0, 0, DPR, 0, 0);
+  const rgb = c => `rgb(${c[0]},${c[1]},${c[2]})`;
+  const R = Math.hypot(Math.max(gx, W - gx), Math.max(gy, H - gy));
+  const gr = b.createRadialGradient(gx, gy, 0, gx, gy, R);
+  gr.addColorStop(0, rgb(BG.glow)); gr.addColorStop(0.34, rgb(BG.mid));
+  gr.addColorStop(0.62, rgb(BG.base)); gr.addColorStop(1, rgb(BG.edge));
+  b.fillStyle = gr; b.fillRect(0, 0, W, H);
+  const id = b.getImageData(0, 0, bgCv.width, bgCv.height), d = id.data;
+  for (let i = 0; i < d.length; i += 4) {
+    const n = (Math.random() - 0.5) * 3.2;
+    d[i] += n; d[i + 1] += n; d[i + 2] += n;
+  }
+  b.putImageData(id, 0, 0);
+}
+
 function buildFrame() {
+  // the glow sits behind the head (between the faces for a group), or behind the welcome card
+  if (shape) buildBackdrop(stage.cx, shape.faceY * 0.6 + stage.cy * 0.4);
+  else { const r = emptyEl.getBoundingClientRect(); buildBackdrop(W / 2, r.width ? r.top + r.height * 0.45 : H / 2); }
   frameCv = document.createElement('canvas');
   frameCv.width = W * DPR; frameCv.height = H * DPR;
   const f = frameCv.getContext('2d');
@@ -1073,11 +1103,15 @@ function step(dt) {
 
   // Longer trails while it is smoke, crisp while it is a portrait.
   ctx.globalCompositeOperation = 'source-over';
-  ctx.fillStyle = `rgba(34,35,38,${(0.22 + 0.28 * Gs).toFixed(3)})`;
+  const trailA = 0.22 + 0.28 * Gs;
   // Smoke density is scaled by particle count per screen area, so a big screen with many
   // particles does not turn into a solid grey blanket. Quieter still behind the welcome card.
-  const smokeA = Math.min(0.045, 0.045 * 9000 / Math.max(1, P.length) * (W * H) / 1e6) * (shape ? 1 : 0.6);
-  ctx.fillRect(0, 0, W, H);
+  const smokeA = Math.min(0.036, 0.036 * 9000 / Math.max(1, P.length) * (W * H) / 1e6) * (shape ? 1 : 0.25);
+  if (bgCv) {
+    ctx.save(); ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.globalAlpha = trailA; ctx.drawImage(bgCv, 0, 0);
+    ctx.restore();
+  } else { ctx.fillStyle = `rgba(24,21,20,${trailA.toFixed(3)})`; ctx.fillRect(0, 0, W, H); }
   if (frameCv) {
     ctx.save(); ctx.setTransform(1, 0, 0, 1, 0, 0);
     ctx.globalAlpha = 0.5 + 0.5 * Gs;
@@ -1274,7 +1308,7 @@ function download(blob, name) {
 function scatterAll() {
   for (const p of P) { p.x = p.fx = Math.random() * W; p.y = p.fy = Math.random() * H; p.fvx = p.fvy = 0; p.e = 0; }
   G = 0; dir = 1; hold = 0;
-  ctx.fillStyle = '#222326'; ctx.fillRect(0, 0, W, H);
+  if (bgCv) { ctx.save(); ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.drawImage(bgCv, 0, 0); ctx.restore(); }
 }
 function syncButtons() {
   const ex = !!exporting;
