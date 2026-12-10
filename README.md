@@ -48,6 +48,8 @@ To rebuild `lib/` from the original sources: `python3 tools/build_lib.py`
 8. **Finish:** in the last moments of forming, the cut-out photo itself (up to 1200 px, same light shading) fades in over the dots, so faces end sharp with no gaps; the dots stay visible through it as texture. It is the first thing to go when the portrait dissolves.
 9. **Cut edges:** where the photo's own edge cuts through the body (a bust cut off at the bottom, an arm at the side), the body fades into smoke instead of ending on a hard straight line.
 10. **Size:** the portrait fills the arch as far as the side ornaments allow; wide groups get a flatter dome.
+11. **Clean body:** small holes inside the person (loose clothes, a scarf) are filled; dots stay small and fade out near the outline once the photo layer is in, so edges read as soft smoke instead of a ring of beads.
+12. **Touch and mouse:** moving the mouse over the portrait, or dragging a finger across it, pushes the dots apart into swirling smoke; they drift back into place within about a second.
 
 ## Third-party licences
 
