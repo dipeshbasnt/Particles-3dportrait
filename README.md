@@ -27,6 +27,7 @@ lib/mediapipe-wasm-loader.js     its WebAssembly loader
 lib/mediapipe-wasm-data.js  the WebAssembly binary (base64)
 lib/selfie-model-data.js    the selfie_multiclass_256x256 model (base64)
 lib/gifenc.js               GIF encoder 1.0.3
+lib/fonts/                  Cormorant Garamond italic and Jost (woff2)
 lib/licenses/               third-party licences and notices
 tools/build_lib.py          rebuilds lib/ from the original sources (checksum-verified)
 start.sh, start.bat         optional local web server
@@ -50,9 +51,16 @@ To rebuild `lib/` from the original sources: `python3 tools/build_lib.py`
 10. **Size:** the portrait fills the arch as far as the side ornaments allow; wide groups get a flatter dome.
 11. **Clean body:** small holes inside the person (loose clothes, a scarf) are filled; dots stay small and fade out near the outline once the photo layer is in, so edges read as soft smoke instead of a ring of beads.
 12. **Touch and mouse:** moving the mouse over the portrait, or dragging a finger across it, pushes the dots apart into swirling smoke; they drift back into place within about a second.
+13. **Saving:** the red **Save** button opens a menu (Image, GIF, Video); every save ends in a sheet with a preview. On phones, **Save or share** opens the phone's own options (Save to Photos, WhatsApp...); there is also a normal download, and on iPhone you can press and hold the picture. The GIF is only the portrait in its arch (at most 320 x 400, 10 fps, about 3-4 MB), shows a progress bar with Cancel, and keeps going when the tab is in the background. Inside Instagram, Facebook or TikTok's built-in browser, saving is often blocked: the sheet says to open the page in the real browser.
+14. **Two looks:** **Smoke** (soft dots that rise and curl) and **Universe** (tiny twinkling stars that circle like a galaxy, then gather into the portrait, with a few left orbiting around it). Switch on the welcome card or in the toolbar; the choice is remembered on the device.
+15. **Speed:** the dots are drawn with WebGL in one batch (measured on an ordinary laptop: 15-20 fps before, 60 fps now; 60 fps with a phone-speed processor too). Devices without WebGL use the 2D canvas with fewer dots. The app also times its own frames: if a device cannot keep up, it quietly uses fewer dots, switching only while everything is scattered so a portrait never jumps. Window resizes are batched, and on the web the person finder is read as plain text (not a script), so it takes about half the memory.
+16. **Framing:** a portrait is about the face. When a photo shows the body far below the waist and the screen is wide, the figure is framed waist-up (fading into smoke below), which makes faces about twice as large. On a tall phone screen, where the whole figure already fits large, it is kept. **Whole body** in the settings always keeps the full figure.
+17. **Offline updates:** the person finder (about 22 MB) is kept in its own store on the device, so an app update downloads only the small files (about 300 KB). With data saver on, it is kept the first time a photo is processed instead of on the first visit.
 
 ## Third-party licences
 
 - MediaPipe Tasks Vision: Apache-2.0. See `lib/licenses/mediapipe-LICENSE.txt` and `mediapipe-NOTICE.txt`. Modified only to disable usage logging (see `tools/build_lib.py`).
 - Selfie multiclass segmentation model: from Google's MediaPipe model collection. See its model card, linked from the [MediaPipe image segmenter guide](https://ai.google.dev/edge/mediapipe/solutions/vision/image_segmenter), for terms.
 - gifenc: MIT. See `lib/licenses/gifenc-LICENSE.md`.
+- Cormorant Garamond and Jost fonts: SIL Open Font License 1.1. See `lib/licenses/OFL-CormorantGaramond.txt` and `OFL-Jost.txt`.
+- Lucide icons (drawn inline in `index.html`): ISC. See `lib/licenses/lucide-LICENSE.txt`.

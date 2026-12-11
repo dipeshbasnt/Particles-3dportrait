@@ -11,6 +11,8 @@
 <title>Smoke Portrait</title>
 <meta name="description" content="Turn a photo of a person into an animated portrait that condenses out of smoke. Runs offline; photos never leave your device.">
 <meta name="theme-color" content="#181514">
+<link rel="preload" href="lib/fonts/jost.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="lib/fonts/cormorant-garamond-italic.woff2" as="font" type="font/woff2" crossorigin>
 <meta name="color-scheme" content="dark">
 <link rel="icon" href="icon.svg" type="image/svg+xml">
 <!-- Link previews (WhatsApp, Facebook, Messenger, LinkedIn, X...). Previews need absolute URLs;
@@ -33,7 +35,13 @@
 <style>
   /* 60-30-10 palette: charcoal (60%), moonlit silver (30%), signal red (10%) */
   :root{--charcoal:#181514;--panel:#2A2522;--silver:#C5CBD3;--silver-dim:#8E96A3;--line:#4F4744;--red:#E53A2F;--red-hi:#F04A3E}
-  html,body{margin:0;height:100%;background:var(--charcoal);overflow:hidden;font-family:system-ui,-apple-system,"Segoe UI",sans-serif;color:var(--silver)}
+  /* Type: Cormorant Garamond italic (a book face of the Art Nouveau years) for names and titles,
+     Jost (a Futura revival, the geometric sans of the same period) for everything you read or press.
+     Both are in lib/fonts (SIL Open Font License), so they work offline. */
+  @font-face{font-family:"Cormorant";src:url(lib/fonts/cormorant-garamond-italic.woff2) format("woff2");font-style:italic;font-weight:300 700;font-display:swap}
+  @font-face{font-family:"Jost";src:url(lib/fonts/jost.woff2) format("woff2");font-style:normal;font-weight:100 900;font-display:swap}
+  :root{--serif:"Cormorant",Georgia,"Times New Roman",serif;--sans:"Jost",system-ui,-apple-system,"Segoe UI",sans-serif}
+  html,body{margin:0;height:100%;background:var(--charcoal);overflow:hidden;font-family:var(--sans);font-size:15px;color:var(--silver)}
   body.idle{cursor:none}
   canvas{display:block;width:100vw;height:100vh;touch-action:none}   /* a finger drag stirs the smoke instead of scrolling */
   [hidden]{display:none!important}
@@ -44,7 +52,21 @@
   button.primary:hover{background:var(--red-hi);border-color:var(--red-hi)}
   button.link{border:0;padding:0;border-radius:0;text-decoration:underline;text-underline-offset:3px}
   button:focus-visible,input:focus-visible{outline:2px solid var(--red);outline-offset:2px}
-  .panel{background:rgba(42,44,48,.9);border:1px solid var(--line);backdrop-filter:blur(8px)}
+  .panel{background:rgba(42,37,34,.92);border:1px solid var(--line);backdrop-filter:blur(8px)}
+
+  /* Save sheet: progress while a GIF is made, then a preview with Save/Share/Download */
+  #sheetWrap{position:fixed;inset:0;display:grid;place-items:center;background:rgba(12,10,10,.6);z-index:40;padding:16px;box-sizing:border-box}
+  #sheet{width:min(380px,100%);max-height:100%;overflow:auto;box-sizing:border-box;padding:20px;border-radius:18px;text-align:center;
+         display:flex;flex-direction:column;gap:14px}
+  #sheet h2{margin:0;font:italic 600 27px/1.1 var(--serif);color:#fff}
+  #sheetProg{height:8px;border-radius:99px;background:var(--line);overflow:hidden}
+  #sheetBar{height:100%;width:0;background:var(--red);border-radius:99px;transition:width .2s}
+  #sheetPct{font-size:13px;color:var(--silver-dim);margin-top:-6px}
+  #sheetPrev img,#sheetPrev video{display:block;max-width:100%;max-height:52vh;margin:0 auto;border-radius:10px;-webkit-touch-callout:default;user-select:auto}
+  #sheetNote{margin:0;font-size:13px;line-height:1.5;color:var(--silver)}
+  #sheetNote b{color:#fff}
+  #sheet .row{display:flex;flex-wrap:wrap;gap:8px;justify-content:center}
+  #sheet .row button{display:inline-flex;align-items:center;gap:8px;padding:10px 18px}
 
   /* Welcome: one clear action, shown until there is a portrait */
   #empty{position:fixed;left:50%;top:50%;transform:translate(-50%,-50%);width:min(380px,84vw);box-sizing:border-box;text-align:center;
@@ -52,8 +74,8 @@
   /* the canvas draws an arch around this card (see buildFrame), so it must keep this exact shape */
   body.dragging #empty{border-color:var(--red)}
   body.dragging::after{content:"Drop the photo";position:fixed;inset:12px;border:2px dashed var(--red);border-radius:18px;display:grid;place-items:center;
-                       font:italic 28px Georgia,serif;color:#fff;background:rgba(24,21,20,.6);pointer-events:none;z-index:30}
-  #empty h1{margin:0 0 10px;font-family:Georgia,"Times New Roman",serif;font-style:italic;font-weight:400;font-size:32px;letter-spacing:.01em}
+                       font:italic 600 36px var(--serif);color:#fff;background:rgba(24,21,20,.6);pointer-events:none;z-index:30}
+  #empty h1{margin:0 0 10px;font:italic 600 42px/1.05 var(--serif);letter-spacing:.005em}
   #empty h1 span{color:var(--red)}
   #empty .lead{margin:0 0 22px;font-size:15px;line-height:1.5}
   #empty .primary{padding:12px 26px;font-size:15px}
@@ -61,11 +83,82 @@
   #empty .note{margin:18px 0 0;font-size:11.5px;line-height:1.45;color:var(--silver-dim)}
 
   /* Toolbar: bottom centre, fades away when the mouse is idle (like a video player) */
-  #bar{position:fixed;left:50%;bottom:24px;transform:translateX(-50%);display:flex;align-items:center;gap:6px;padding:7px;border-radius:999px;
-       font-size:13.5px;white-space:nowrap;transition:opacity .4s ease,transform .4s ease}
+  /* Toolbar. Three levels, read left to right: the look (Smoke / Universe), quiet tools, and the
+     one red action (Save). The double hairline repeats the arch's double line. */
+  #bar{position:fixed;left:50%;bottom:22px;transform:translateX(-50%);display:flex;align-items:center;gap:14px;padding:7px 7px 7px 8px;border-radius:16px;
+       font-size:13.5px;white-space:nowrap;box-shadow:inset 0 0 0 3px rgba(42,37,34,.92),inset 0 0 0 4px rgba(197,203,211,.13),0 10px 30px rgba(0,0,0,.35);
+       transition:opacity .4s ease,transform .4s ease}
   #bar.idle{opacity:0;transform:translate(-50%,14px);pointer-events:none}
-  #bar .sep{width:1px;height:22px;background:var(--line);margin:0 4px}
+  #bar.arrive{animation:arrive .7s cubic-bezier(.2,.8,.2,1) both}
+  @keyframes arrive{from{opacity:0;transform:translate(-50%,26px)}}
+  /* Icons: Lucide (ISC licence, lib/licenses), drawn inline so each part can move.
+     Motion answers the person: on hover where there is a mouse, on press everywhere. */
+  svg.i{width:19px;height:19px;flex:none;fill:none;stroke:currentColor;stroke-width:1.75;stroke-linecap:round;stroke-linejoin:round;overflow:visible}
+  svg.i *{transform-box:fill-box;transform-origin:center}
+
+  /* Look switch: a silver thumb slides under the chosen look */
+  .look{position:relative;display:inline-grid;grid-template-columns:1fr 1fr;padding:3px;border-radius:12px;background:rgba(10,9,9,.45);
+        box-shadow:inset 0 0 0 1px var(--line)}
+  .look button{position:relative;z-index:1;display:flex;align-items:center;justify-content:center;gap:6px;border:0;border-radius:9px;padding:6px 12px;
+               font:italic 600 18px/1 var(--serif);color:var(--silver-dim);background:none}
+  .look button:hover{color:var(--silver);background:none}
+  .look button[aria-checked=true]{color:#16120F}
+  .look svg.i{width:18px;height:18px}
+  .look .thumb{position:absolute;z-index:0;top:3px;bottom:3px;left:3px;width:calc(50% - 3px);border-radius:9px;
+               background:linear-gradient(180deg,#E4E8EE,#B9C0CA);box-shadow:0 1px 6px rgba(197,203,211,.25);transition:transform .38s cubic-bezier(.3,1.35,.5,1)}
+  .look[data-on=universe] .thumb{transform:translateX(100%)}
+
+  /* Quiet tools: icon + label, no outline until you point at them */
+  .tools{display:flex;gap:2px}
+  .tool{display:flex;align-items:center;gap:7px;border:0;border-radius:10px;padding:8px 11px;color:var(--silver-dim)}
+  .tool:hover,.tool[aria-expanded=true]{color:#fff;background:rgba(197,203,211,.08)}
+  .tool:active,.look button:active,#saveBtn:active{transform:scale(.96)}
+  /* Scatter / Form: the four corner arrows point out (scatter) or turn round to point in (form) */
+  .c{transition:transform .5s cubic-bezier(.3,1.4,.5,1)}
+  .tool.formed .c{transform:rotate(180deg)}
+
+  /* the moves, played on hover (mouse) or once on press (class .go, see JS) */
+  .w1,.w2,.w3{stroke-dasharray:1;stroke-dashoffset:0}
+  .look button[aria-checked=true] .w1,.look .go .w1{animation:draw .7s ease-out}
+  .look button[aria-checked=true] .w2,.look .go .w2{animation:draw .7s .08s ease-out both}
+  .look button[aria-checked=true] .w3,.look .go .w3{animation:draw .7s .16s ease-out both}
+  .look button[aria-checked=true] .sp,.look .go .sp{animation:twinkle .7s ease-out}
+  .look button[aria-checked=true] .sp2,.look .go .sp2{animation:twinkle .7s .12s ease-out both}
+  .look button[aria-checked=true] .sp3,.look .go .sp3{animation:twinkle .7s .22s ease-out both}
+  .go .plus{animation:turn .5s ease-out}
+  .go .gear,.tool[aria-expanded=true] .gear{animation:spin .7s cubic-bezier(.3,1.2,.5,1)}
+  .go .arrow{animation:drop .55s ease-out}
+  .go .x{animation:turn .45s ease-out}
+  .go .tl{translate:-1.5px -1.5px} .go .tr{translate:1.5px -1.5px} .go .br{translate:1.5px 1.5px} .go .bl{translate:-1.5px 1.5px}
+  .c{transition:transform .5s cubic-bezier(.3,1.4,.5,1),translate .25s ease-out}
+  @media (hover:hover){
+    .tool:hover .plus{animation:turn .5s ease-out}
+    .tool:hover .gear{animation:spin .7s cubic-bezier(.3,1.2,.5,1)}
+    #saveBtn:hover .arrow,#sheetDl:hover .arrow{animation:drop .55s ease-out}
+    .tool:hover .x{animation:turn .45s ease-out}
+    .tool:hover .tl{translate:-1.5px -1.5px} .tool:hover .tr{translate:1.5px -1.5px} .tool:hover .br{translate:1.5px 1.5px} .tool:hover .bl{translate:-1.5px 1.5px}
+    .look button:hover .w1{animation:draw .7s ease-out} .look button:hover .w2{animation:draw .7s .08s ease-out both} .look button:hover .w3{animation:draw .7s .16s ease-out both}
+    .look button:hover .sp{animation:twinkle .7s ease-out} .look button:hover .sp2{animation:twinkle .7s .12s ease-out both} .look button:hover .sp3{animation:twinkle .7s .22s ease-out both}
+  }
+  @keyframes draw{from{stroke-dashoffset:1}}
+  @keyframes twinkle{0%{transform:scale(.3) rotate(-30deg);opacity:.2}60%{transform:scale(1.18)}100%{transform:none}}
+  @keyframes turn{from{transform:rotate(-90deg)}}
+  @keyframes spin{from{transform:rotate(-120deg)}}
+  @keyframes drop{0%{transform:none}35%{transform:translateY(3px)}65%{transform:translateY(-1px)}100%{transform:none}}
+
+  /* Save: the one red action; its menu unfolds upwards from the button */
+  .saveWrap{position:relative}
+  #saveBtn{display:flex;align-items:center;gap:7px;padding:9px 18px 9px 14px;border-radius:11px;font-weight:600;letter-spacing:.01em;
+           box-shadow:0 2px 14px rgba(229,58,47,.35)}
+  #saveMenu{position:absolute;right:0;bottom:calc(100% + 12px);width:250px;padding:6px;border-radius:14px;display:flex;flex-direction:column;gap:2px;
+            transform-origin:85% 100%;animation:unfold .22s cubic-bezier(.2,.9,.3,1.2);box-shadow:0 12px 34px rgba(0,0,0,.45)}
+  @keyframes unfold{from{opacity:0;transform:scale(.92) translateY(6px)}}
+  #saveMenu button{display:flex;flex-direction:column;align-items:flex-start;gap:2px;border:0;border-radius:10px;padding:9px 12px;text-align:left;white-space:normal}
+  #saveMenu button:hover,#saveMenu button:focus-visible{background:rgba(197,203,211,.09)}
+  #saveMenu b{font:italic 600 21px/1.1 var(--serif);color:#fff}
+  #saveMenu small{font-size:12.5px;color:var(--silver-dim)}
   #recLabel{display:inline-block;color:#fff;padding:0 8px}
+  #empty .look{margin-top:18px}
   #recLabel::first-letter{color:var(--red)}
   #settings{position:fixed;left:50%;bottom:84px;transform:translateX(-50%);width:270px;box-sizing:border-box;padding:14px 16px;border-radius:14px;
             display:flex;flex-direction:column;gap:12px;font-size:13.5px}
@@ -75,8 +168,18 @@
   #toast{position:fixed;left:50%;top:14px;transform:translate(-50%,-8px);max-width:min(520px,86vw);padding:10px 16px;border-radius:12px;
          font-size:13.5px;line-height:1.45;text-align:center;opacity:0;pointer-events:none;transition:opacity .3s,transform .3s}
   #toast.show{opacity:1;transform:translate(-50%,0)}
-  @media (max-width:640px){#bar{flex-wrap:wrap;justify-content:center;border-radius:18px;width:calc(100vw - 24px);box-sizing:border-box;bottom:12px}#bar .sep{display:none}}
-  @media (prefers-reduced-motion:reduce){#bar,#toast{transition:none}}
+  /* Phones: one row. Tools show only their icons (their names stay as labels for screen readers) */
+  @media (max-width:640px){
+    #bar{width:calc(100vw - 20px);box-sizing:border-box;bottom:10px;gap:4px;justify-content:space-between}
+    .tool span{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
+    #bar .look button{padding:6px 9px;font-size:17px}
+    #bar .look svg.i{display:none}
+    .tool{padding:8px}
+    #saveBtn{padding:9px 12px 9px 10px}
+    #saveMenu{width:min(250px,calc(100vw - 40px))}
+  }
+  @media (max-width:360px){#bar .look svg.i{display:block}#bar .look button span{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}}
+  @media (prefers-reduced-motion:reduce){#bar,#toast,.look .thumb,.dots circle{transition:none}#bar.arrive,#saveMenu,svg.i *{animation:none!important;transition:none!important}}
 </style>
 </head>
 <body>
@@ -85,23 +188,38 @@
 
 <section id="empty" class="panel" aria-labelledby="emptyTitle">
   <h1 id="emptyTitle">Smoke <span>&middot;</span> Portrait</h1>
-  <p class="lead">Turn a photo of a person into a portrait that condenses out of smoke.</p>
+  <p class="lead" id="lead">Turn a photo of a person into a portrait that condenses out of smoke.</p>
   <button id="pick" class="primary">Choose photo…</button>
   <p class="hint">or drop a photo anywhere &middot; <button id="demo" class="link">try the demo</button></p>
+  <div class="look" role="radiogroup" aria-label="Look">
+    <button role="radio" data-look="smoke" id="wSmoke"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path class="w1" pathLength="1" d="M12.8 19.6A2 2 0 1 0 14 16H2"/><path class="w2" pathLength="1" d="M17.5 8a2.5 2.5 0 1 1 2 4H2"/><path class="w3" pathLength="1" d="M9.8 4.4A2 2 0 1 1 11 8H2"/></svg><span>Smoke</span></button>
+    <button role="radio" data-look="universe" id="wUniverse"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path class="sp" d="M11.017 2.814a1 1 0 0 1 1.966 0l1.051 5.558a2 2 0 0 0 1.594 1.594l5.558 1.051a1 1 0 0 1 0 1.966l-5.558 1.051a2 2 0 0 0-1.594 1.594l-1.051 5.558a1 1 0 0 1-1.966 0l-1.051-5.558a2 2 0 0 0-1.594-1.594l-5.558-1.051a1 1 0 0 1 0-1.966l5.558-1.051a2 2 0 0 0 1.594-1.594z"/><g class="sp2"><path d="M20 2v4"/><path d="M22 4h-4"/></g><circle class="sp3" cx="4" cy="20" r="2"/></svg><span>Universe</span></button>
+    <i class="thumb" aria-hidden="true"></i>
+  </div>
   <p class="note" id="emptyNote">Works offline. Photos never leave this device.</p>
 </section>
 
 <nav id="bar" class="panel" aria-label="Portrait controls" hidden>
-  <button id="newPhoto">New photo</button>
-  <button id="toggle">Scatter</button>
-  <span class="sep" aria-hidden="true"></span>
-  <button id="savePng" class="primary">Save image</button>
-  <button id="saveGif">Save GIF</button>
-  <button id="saveVid">Save video</button>
+  <div class="look" role="radiogroup" aria-label="Look">
+    <button role="radio" data-look="smoke" id="bSmoke"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path class="w1" pathLength="1" d="M12.8 19.6A2 2 0 1 0 14 16H2"/><path class="w2" pathLength="1" d="M17.5 8a2.5 2.5 0 1 1 2 4H2"/><path class="w3" pathLength="1" d="M9.8 4.4A2 2 0 1 1 11 8H2"/></svg><span>Smoke</span></button>
+    <button role="radio" data-look="universe" id="bUniverse"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path class="sp" d="M11.017 2.814a1 1 0 0 1 1.966 0l1.051 5.558a2 2 0 0 0 1.594 1.594l5.558 1.051a1 1 0 0 1 0 1.966l-5.558 1.051a2 2 0 0 0-1.594 1.594l-1.051 5.558a1 1 0 0 1-1.966 0l-1.051-5.558a2 2 0 0 0-1.594-1.594l-5.558-1.051a1 1 0 0 1 0-1.966l5.558-1.051a2 2 0 0 0 1.594-1.594z"/><g class="sp2"><path d="M20 2v4"/><path d="M22 4h-4"/></g><circle class="sp3" cx="4" cy="20" r="2"/></svg><span>Universe</span></button>
+    <i class="thumb" aria-hidden="true"></i>
+  </div>
+  <div class="tools">
+    <button id="newPhoto" class="tool" title="New photo"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 11.5V19a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h7.5"/><path d="m21 15-3.086-3.086a2 2 0 0 0-2.828 0L6 21"/><circle cx="9" cy="9" r="2"/><g class="plus"><path d="M16 5h6"/><path d="M19 2v6"/></g></svg><span>New photo</span></button>
+    <button id="toggle" class="tool" title="Scatter"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><g class="c tl"><path d="M3 8V3h5"/><path d="M9 9 3 3"/></g><g class="c tr"><path d="M21 8V3h-5"/><path d="m15 9 6-6"/></g><g class="c br"><path d="M21 16v5h-5"/><path d="m15 15 6 6"/></g><g class="c bl"><path d="M3 16v5h5"/><path d="m3 21 6-6"/></g></svg><span id="toggleLabel">Scatter</span></button>
+    <button id="gear" class="tool" title="Settings" aria-expanded="false" aria-controls="settings"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><g class="gear"><path d="M9.671 4.136a2.34 2.34 0 0 1 4.659 0 2.34 2.34 0 0 0 3.319 1.915 2.34 2.34 0 0 1 2.33 4.033 2.34 2.34 0 0 0 0 3.831 2.34 2.34 0 0 1-2.33 4.033 2.34 2.34 0 0 0-3.319 1.915 2.34 2.34 0 0 1-4.659 0 2.34 2.34 0 0 0-3.32-1.915 2.34 2.34 0 0 1-2.33-4.033 2.34 2.34 0 0 0 0-3.831A2.34 2.34 0 0 1 6.35 6.051a2.34 2.34 0 0 0 3.319-1.915"/><circle cx="12" cy="12" r="3"/></g></svg><span>Settings</span></button>
+  </div>
   <span id="recLabel" hidden></span>
-  <button id="cancelRec" hidden>Cancel</button>
-  <span class="sep" aria-hidden="true"></span>
-  <button id="gear" aria-expanded="false" aria-controls="settings">Settings</button>
+  <button id="cancelRec" class="tool" hidden><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><g class="x"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></g></svg><span>Cancel</span></button>
+  <div class="saveWrap">
+    <button id="saveBtn" class="primary" aria-haspopup="menu" aria-expanded="false" aria-controls="saveMenu"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><g class="arrow"><path d="M12 15V3"/><path d="m7 10 5 5 5-5"/></g></svg><span>Save</span></button>
+    <div id="saveMenu" class="panel" role="menu" aria-label="Save as" hidden>
+      <button role="menuitem" id="savePng"><b>Image</b><small>A still picture of the portrait</small></button>
+      <button role="menuitem" id="saveGif"><b>GIF</b><small>A short loop that plays anywhere</small></button>
+      <button role="menuitem" id="saveVid"><b>Video</b><small>Smooth motion, best for sharing</small></button>
+    </div>
+  </div>
 </nav>
 
 <div id="settings" class="panel" role="dialog" aria-label="Settings" hidden>
@@ -109,6 +227,22 @@
   <label>Paint colours <input type="checkbox" id="colors" checked></label>
   <label>Gentle 3D sway <input type="checkbox" id="rotate"></label>
   <label>Auto cycle <input type="checkbox" id="auto" checked></label>
+  <label>Whole body <input type="checkbox" id="whole"></label>
+</div>
+
+<div id="sheetWrap" hidden>
+  <div id="sheet" class="panel" role="dialog" aria-modal="true" aria-labelledby="sheetTitle">
+    <h2 id="sheetTitle"></h2>
+    <div id="sheetProg" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><div id="sheetBar"></div></div>
+    <div id="sheetPct"></div>
+    <div id="sheetPrev"></div>
+    <p id="sheetNote"></p>
+    <div class="row">
+      <button id="sheetShare" class="primary"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><circle cx="18" cy="5" r="3"/><circle cx="6" cy="12" r="3"/><circle cx="18" cy="19" r="3"/><path d="m8.59 13.51 6.83 3.98"/><path d="m15.41 6.51-6.82 3.98"/></svg>Save or share</button>
+      <button id="sheetDl"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><g class="arrow"><path d="M12 15V3"/><path d="m7 10 5 5 5-5"/></g></svg>Download</button>
+      <button id="sheetClose">Close</button>
+    </div>
+  </div>
 </div>
 
 <div id="toast" class="panel" role="status" aria-live="polite"></div>
@@ -127,14 +261,114 @@
   4. Smoke motion: curl noise (Bridson et al. 2007) - divergence-free, so smoke doesn't clump.
      Away from the face, particles keep drifting, so the portrait dissolves into smoke at its edges.
 */
-const cv = document.getElementById('c');
-const ctx = cv.getContext('2d');
+let cv = document.getElementById('c');
 const $ = id => document.getElementById(id);
+
+/* ---------- drawing: WebGL first, 2D canvas as the fallback ----------
+   Measured on an ordinary laptop chip: 10,000 soft dots drawn one by one through the 2D canvas
+   ran at 10-20 fps (4-5 fps on a phone-speed CPU); the same dots as one WebGL draw call run at
+   60 fps on both. So the dots, the backdrop, the frame and the photo layer are drawn with WebGL
+   wherever it exists, and the 2D canvas (same picture, fewer dots) only where it does not. */
+let gl = null, ctx = null, GLR = null;
+// qScale: automatic quality. Devices that cannot keep up get fewer dots (see frame()).
+let qScale = 1;
+function makeGL(canvas) {
+  const g = canvas.getContext('webgl', { alpha: false, antialias: false, depth: false, stencil: false,
+                                         premultipliedAlpha: true, preserveDrawingBuffer: true });   // kept between frames: the smoke trails
+  if (!g) return null;
+  const sh = (t, src) => { const o = g.createShader(t); g.shaderSource(o, src); g.compileShader(o);
+                           if (!g.getShaderParameter(o, g.COMPILE_STATUS)) throw new Error(g.getShaderInfoLog(o)); return o; };
+  const prog = (vs, fs) => { const o = g.createProgram(); g.attachShader(o, sh(g.VERTEX_SHADER, vs)); g.attachShader(o, sh(g.FRAGMENT_SHADER, fs));
+                             g.linkProgram(o); if (!g.getProgramParameter(o, g.LINK_STATUS)) throw new Error(g.getProgramInfoLog(o)); return o; };
+  // Dots: one point each. aP = x, y, size (CSS px); aC = r, g, b, alpha.
+  const dots = prog(`attribute vec4 aP; attribute vec4 aC; uniform vec2 uRes; uniform float uDPR, uMax; varying vec4 vC;
+    void main() {
+      vec2 c = aP.xy / uRes * 2.0 - 1.0; gl_Position = vec4(c.x, -c.y, 0.0, 1.0);
+      float s = aP.z * uDPR, a = aC.a;
+      if (s < 1.5) { a *= s * s / 2.25; s = 1.5; }      // below a pixel: fainter, not smaller
+      gl_PointSize = min(s, uMax); vC = vec4(aC.rgb, a);
+    }`,
+    `precision mediump float; varying vec4 vC; uniform float uStar;
+    void main() {
+      float d = length(gl_PointCoord - 0.5) * 2.0;
+      float soft = d < 0.7 ? 1.0 - 0.143 * d : 0.9 * clamp((1.0 - d) / 0.3, 0.0, 1.0);    // the 2D sprite's gradient
+      float star = clamp(1.0 - d * 2.6, 0.0, 1.0) + 0.32 * exp(-d * d * 7.0) * step(d, 1.0); // bright core + faint glow
+      float a = vC.a * mix(soft, min(1.0, star), uStar);
+      gl_FragColor = vec4(vC.rgb * a, a);
+    }`);
+  // Pictures (backdrop, frame, photo): a textured rectangle at an opacity.
+  const pics = prog(`attribute vec2 aQ; uniform vec4 uRect; uniform vec2 uRes; varying vec2 vUV;
+    void main() { vec2 p = mix(uRect.xy, uRect.zw, aQ); vec2 c = p / uRes * 2.0 - 1.0; gl_Position = vec4(c.x, -c.y, 0.0, 1.0); vUV = aQ; }`,
+    `precision mediump float; uniform sampler2D uT; uniform float uA; varying vec2 vUV;
+    void main() { gl_FragColor = texture2D(uT, vUV) * uA; }`);
+  const L = (pr, n) => g.getUniformLocation(pr, n);
+  const u = { dRes: L(dots, 'uRes'), dDPR: L(dots, 'uDPR'), dMax: L(dots, 'uMax'), dStar: L(dots, 'uStar'),
+              pRect: L(pics, 'uRect'), pRes: L(pics, 'uRes'), pA: L(pics, 'uA'), pT: L(pics, 'uT') };
+  const aP = g.getAttribLocation(dots, 'aP'), aC = g.getAttribLocation(dots, 'aC'), aQ = g.getAttribLocation(pics, 'aQ');
+  const quad = g.createBuffer(); g.bindBuffer(g.ARRAY_BUFFER, quad); g.bufferData(g.ARRAY_BUFFER, new Float32Array([0, 0, 1, 0, 0, 1, 1, 1]), g.STATIC_DRAW);
+  const dotBuf = g.createBuffer();
+  const maxPt = g.getParameter(g.ALIASED_POINT_SIZE_RANGE)[1] || 64;
+  const slots = {};
+  g.enable(g.BLEND); g.blendFunc(g.ONE, g.ONE_MINUS_SRC_ALPHA);
+  g.pixelStorei(g.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true);
+  return {
+    g,
+    resize() { g.viewport(0, 0, canvas.width, canvas.height); },
+    // A canvas is uploaded when it is new to its slot (or `fresh` says its pixels changed).
+    image(slot, src, x0, y0, x1, y1, alpha, fresh) {
+      let sl = slots[slot];
+      if (!sl) { sl = slots[slot] = { tex: g.createTexture(), src: null };
+                 g.bindTexture(g.TEXTURE_2D, sl.tex);
+                 for (const [k, v] of [[g.TEXTURE_MIN_FILTER, g.LINEAR], [g.TEXTURE_MAG_FILTER, g.LINEAR], [g.TEXTURE_WRAP_S, g.CLAMP_TO_EDGE], [g.TEXTURE_WRAP_T, g.CLAMP_TO_EDGE]]) g.texParameteri(g.TEXTURE_2D, k, v); }
+      g.bindTexture(g.TEXTURE_2D, sl.tex);
+      if (sl.src !== src || fresh) { g.texImage2D(g.TEXTURE_2D, 0, g.RGBA, g.RGBA, g.UNSIGNED_BYTE, src); sl.src = src; }
+      g.useProgram(pics);
+      g.uniform4f(u.pRect, x0, y0, x1, y1); g.uniform2f(u.pRes, W, H); g.uniform1f(u.pA, alpha); g.uniform1i(u.pT, 0);
+      g.bindBuffer(g.ARRAY_BUFFER, quad);
+      g.disableVertexAttribArray(aP); g.disableVertexAttribArray(aC);
+      g.enableVertexAttribArray(aQ); g.vertexAttribPointer(aQ, 2, g.FLOAT, false, 0, 0);
+      g.drawArrays(g.TRIANGLE_STRIP, 0, 4);
+    },
+    dots(buf, n, star) {
+      if (!n) return;
+      g.useProgram(dots);
+      g.uniform2f(u.dRes, W, H); g.uniform1f(u.dDPR, DPR); g.uniform1f(u.dMax, maxPt); g.uniform1f(u.dStar, star ? 1 : 0);
+      g.bindBuffer(g.ARRAY_BUFFER, dotBuf); g.bufferData(g.ARRAY_BUFFER, buf.subarray(0, n * 8), g.STREAM_DRAW);
+      g.disableVertexAttribArray(aQ);
+      g.enableVertexAttribArray(aP); g.vertexAttribPointer(aP, 4, g.FLOAT, false, 32, 0);
+      g.enableVertexAttribArray(aC); g.vertexAttribPointer(aC, 4, g.FLOAT, false, 32, 16);
+      g.drawArrays(g.POINTS, 0, n);
+    },
+    forget() { for (const k in slots) delete slots[k]; },
+  };
+}
+try { GLR = makeGL(cv); } catch (e) { console.warn('WebGL drawing unavailable, using 2D:', e); GLR = null; }
+if (GLR) gl = GLR.g;
+else {                                   // a canvas that tried WebGL cannot switch to 2D: use a fresh one
+  const fresh = document.createElement('canvas'); fresh.id = cv.id;
+  for (const a of cv.getAttributeNames()) if (a !== 'id') fresh.setAttribute(a, cv.getAttribute(a));
+  cv.replaceWith(fresh); cv = fresh; ctx = cv.getContext('2d');
+  qScale = 0.6;                          // the 2D canvas draws far fewer dots per frame
+}
+// The graphics driver can drop the WebGL context (a GPU reset, too many tabs): wait, then rebuild.
+cv.addEventListener('webglcontextlost', e => { e.preventDefault(); glLost = true; });
+cv.addEventListener('webglcontextrestored', () => {
+  try { GLR = makeGL(cv); gl = GLR.g; GLR.resize(); glLost = false; buildFrame(); } catch (e) { console.warn(e); }
+});
+let glLost = false;
+// one layer (backdrop, frame, photo) at an opacity, on either backend
+function drawLayer(slot, src, x0, y0, x1, y1, alpha, fresh) {
+  if (GLR) GLR.image(slot, src, x0, y0, x1, y1, alpha, fresh);
+  else { ctx.save(); ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.globalAlpha = alpha;
+         ctx.drawImage(src, x0 * DPR, y0 * DPR, (x1 - x0) * DPR, (y1 - y0) * DPR); ctx.restore(); }
+}
+let dotBuf = new Float32Array(8 * 16000);
 const pickBtn = $('pick'), demoBtn = $('demo'), fileIn = $('file'), emptyEl = $('empty'), barEl = $('bar'),
       newBtn = $('newPhoto'), toggleBtn = $('toggle'), savePngBtn = $('savePng'), saveGifBtn = $('saveGif'),
       saveVidBtn = $('saveVid'), cancelBtn = $('cancelRec'), recLabel = $('recLabel'), gearBtn = $('gear'),
       settingsEl = $('settings'), toastEl = $('toast'), countIn = $('count'), countVal = $('countVal'),
-      colorsIn = $('colors'), rotateIn = $('rotate'), autoIn = $('auto');
+      colorsIn = $('colors'), rotateIn = $('rotate'), autoIn = $('auto'), wholeIn = $('whole'),
+      saveBtn = $('saveBtn'), saveMenu = $('saveMenu'), toggleLabel = $('toggleLabel');
 
 const MAX_DIM = 420;               // analysis resolution (long side)
 const BG_TOL = 42;                 // colour fallback: distance that still counts as background
@@ -143,7 +377,12 @@ const SILVER = [197, 203, 211];    // moonlit silver: scattering smoke
 // Everything loads from lib/ in this folder (see tools/build_lib.py): no CDN, works offline.
 
 let W, H, DPR, stage;
-let N = 10000;
+let N = 10000;   // the 2D fallback starts with fewer (set where the renderer is chosen)
+// Two looks: 'smoke' (soft dots that rise and curl) and 'universe' (tiny twinkling stars that
+// orbit like a galaxy, then condense into the portrait). Remembered on this device.
+let STYLE = (() => { try { return localStorage.getItem('style') === 'universe' ? 'universe' : 'smoke'; } catch { return 'smoke'; } })();
+// Stars are small, so the universe look uses more of them where the graphics chip draws them.
+const countFor = () => Math.max(1500, Math.round(N * (STYLE === 'universe' && GLR ? 1.6 : 1) * qScale));
 let P = [];
 let shape = null;
 let T = 0;
@@ -157,14 +396,22 @@ function resize() {
   DPR = Math.min(window.devicePixelRatio || 1, 2);
   W = window.innerWidth; H = window.innerHeight;
   cv.width = W * DPR; cv.height = H * DPR;
-  ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  if (ctx) ctx.setTransform(DPR, 0, 0, DPR, 0, 0); else GLR.resize();
   // The artwork keeps clear of the toolbar strip at the bottom (one row, or two on phones),
   // so the toolbar never covers the portrait or its arch even while it is showing.
   // A strip at the top stays free for messages in the same way.
-  const reserve = W <= 640 ? 116 : 80, topRes = 64;
+  // The strips are kept small: messages are brief, and the toolbar hides itself; while it shows
+  // it only reaches the faded bottom edge of the bust, never the face.
+  const reserve = W <= 640 ? 76 : H < 600 ? 44 : 60, topRes = H < 600 ? 22 : 34;
   stage = { left: 0, cx: W / 2, cy: topRes + (H - reserve - topRes) / 2, w: W, h: H - reserve - topRes, top: topRes, bottom: H - reserve };
 }
-window.addEventListener('resize', () => { resize(); layout(); buildFrame(); });
+// Resizes come in bursts (dragging a window edge; a phone's address bar sliding in and out),
+// and each rebuild redraws the full-screen backdrop: rebuild once, when the burst settles.
+let resizeTimer = 0;
+window.addEventListener('resize', () => {
+  clearTimeout(resizeTimer);
+  resizeTimer = setTimeout(() => { resize(); layout(); buildFrame(); }, 120);
+});
 resize();
 
 /* ---------- sprites (colour-quantised, cached) ---------- */
@@ -174,20 +421,28 @@ function keyOf(r, g, b) {
   return ((c(r) >> 3) << 10) | ((c(g) >> 3) << 5) | (c(b) >> 3);
 }
 const SILVER_K = keyOf(SILVER[0], SILVER[1], SILVER[2]);
-function spriteFor(key) {
-  let s = spriteCache.get(key);
-  if (!s) {
-    s = document.createElement('canvas');
-    s.width = s.height = 32;
-    const x = s.getContext('2d');
+// 2D fallback only. All sprites live on one sheet (one source image for every draw is about
+// twice as fast as one small canvas per colour); the index is the cell on the sheet.
+let sheetCv = null, sheetG = null, sheetN = 0;
+const SHEET_COLS = 32, SHEET_CELLS = 32 * 32;
+function spriteFor(key, star) {
+  const id = key + (star ? 32768 : 0);
+  let s = spriteCache.get(id);
+  if (s === undefined) {
+    if (!sheetCv) { sheetCv = document.createElement('canvas'); sheetCv.width = sheetCv.height = 32 * SHEET_COLS; sheetG = sheetCv.getContext('2d'); }
+    if (sheetN >= SHEET_CELLS) return 0;                       // full (never in practice): reuse the first
+    s = sheetN++;
+    const ox = (s % SHEET_COLS) * 32, oy = ((s / SHEET_COLS) | 0) * 32;
     const r = ((key >> 10) & 31) * 8 + 4, g = ((key >> 5) & 31) * 8 + 4, b = (key & 31) * 8 + 4;
-    const gr = x.createRadialGradient(16, 16, 0, 16, 16, 16);
-    gr.addColorStop(0, `rgba(${r},${g},${b},1)`);
-    gr.addColorStop(0.7, `rgba(${r},${g},${b},0.9)`);
-    gr.addColorStop(1, `rgba(${r},${g},${b},0)`);
-    x.fillStyle = gr;
-    x.fillRect(0, 0, 32, 32);
-    spriteCache.set(key, s);
+    const gr = sheetG.createRadialGradient(ox + 16, oy + 16, 0, ox + 16, oy + 16, 16);
+    if (star) {
+      gr.addColorStop(0, `rgba(${r},${g},${b},1)`); gr.addColorStop(0.3, `rgba(${r},${g},${b},0.5)`);
+      gr.addColorStop(0.45, `rgba(${r},${g},${b},0.2)`); gr.addColorStop(1, `rgba(${r},${g},${b},0)`);
+    } else {
+      gr.addColorStop(0, `rgba(${r},${g},${b},1)`); gr.addColorStop(0.7, `rgba(${r},${g},${b},0.9)`); gr.addColorStop(1, `rgba(${r},${g},${b},0)`);
+    }
+    sheetG.fillStyle = gr; sheetG.fillRect(ox, oy, 32, 32);
+    spriteCache.set(id, s);
   }
   return s;
 }
@@ -249,11 +504,24 @@ function flowAt(x, y) {
 
 /* ---------- helpers ---------- */
 const rnd = (a, b) => a + Math.random() * (b - a);
+// Star colours follow real star temperatures (blue-white, white, warm), cool overall so they
+// read as moonlit silver; a few signal-red stars carry the accent (about 1 in 25).
+function starKey() {
+  const r = Math.random();
+  return r < 0.52 ? keyOf(214, 222, 236) : r < 0.76 ? keyOf(168, 194, 255) : r < 0.96 ? keyOf(255, 216, 176) : keyOf(229, 58, 47);
+}
+// every dot has exactly the same fields in the same order (one hidden class for the JIT)
+function newParticleShape() {
+  return { x: 0, y: 0, fx: 0, fy: 0, fvx: 0, fvy: 0, e: 0, pi: -1, inner: 1, key: 0, keyMid: 0, lx: 0, ly: 0, lz: 0, areaU: 1, ps: 4, pa: 1, drift: 0,
+           dIn: 0, dOut: 0, smokeS: 0, starS: 0, starA: 0, tw: 0, ph: 0, starK: 0, jx: 0, jy: 0, ox: 0, oy: 0, ovx: 0, ovy: 0 };
+}
 function newParticle() {
   const x = rnd(0, W), y = rnd(0, H);
   return { x, y, fx: x, fy: y, fvx: 0, fvy: 0, e: 0,              // f* = free smoke position/velocity
            pi: -1, inner: 1, key: SILVER_K, keyMid: SILVER_K, lx: 0, ly: 0, lz: 0, areaU: 1, ps: 4, pa: 1, drift: 0,
            dIn: Math.random(), dOut: Math.random(), smokeS: rnd(6, 16),
+           // universe: most stars are tiny, a few are bright; each twinkles at its own pace
+           starS: 0.7 + 2.2 * Math.pow(Math.random(), 3), starA: rnd(0.35, 1), tw: rnd(1.2, 3.6), ph: rnd(0, 6.283), starK: starKey(),
            jx: rnd(-0.5, 0.5), jy: rnd(-0.5, 0.5), ox: 0, oy: 0, ovx: 0, ovy: 0 };
 }
 function boxBlur(src, w, h, r) {
@@ -304,13 +572,26 @@ function hasWebGL() {
 }
 async function segmenterAssets() {
   if (!segAssets) {
-    await Promise.all(['lib/mediapipe-vision.js', 'lib/mediapipe-wasm-loader.js',
-                       'lib/mediapipe-wasm-data.js', 'lib/selfie-model-data.js'].map(loadScript));
-    const model = b64Bytes(self.MP_MODEL_B64);
-    // Compile the WebAssembly once, from memory (no fetch, so it also works from file://).
-    const wasmModule = await WebAssembly.compile(b64Bytes(self.MP_WASM_B64));
+    // The two big files hold base64 text. On the web they are fetched as plain text, which the
+    // browser frees once decoded; loaded as <script> (the only way from a file on disk), the
+    // browser keeps the whole 40 MB script source in memory for as long as the page is open.
+    const b64 = async (path, name) => {
+      if (/^https?:$/.test(location.protocol)) {
+        try {
+          const t = await (await fetch(path)).text();
+          const a = t.indexOf('"') + 1, b = t.lastIndexOf('"');
+          if (a > 0 && b > a) return t.slice(a, b);
+        } catch {}
+      }
+      await loadScript(path);
+      const v = self[name]; delete self[name]; return v;
+    };
+    const [, , modelB64, wasmB64] = await Promise.all([loadScript('lib/mediapipe-vision.js'), loadScript('lib/mediapipe-wasm-loader.js'),
+                                                       b64('lib/selfie-model-data.js', 'MP_MODEL_B64'), b64('lib/mediapipe-wasm-data.js', 'MP_WASM_B64')]);
+    const model = b64Bytes(modelB64);
+    // Compile the WebAssembly once, from memory (no fetch of a .wasm, so it also works from file://).
+    const wasmModule = await WebAssembly.compile(b64Bytes(wasmB64));
     segAssets = { ImageSegmenter: self.MPVision.ImageSegmenter, factory: self.ModuleFactory, model, wasmModule };
-    delete self.MP_WASM_B64; delete self.MP_MODEL_B64;            // free ~40 MB of strings
   }
   return segAssets;
 }
@@ -493,6 +774,35 @@ async function analyse(src, usePerson, pass = 0) {
     if (holes.size) for (let i = 0; i < n; i++) if (holes.has(lab[i])) alpha[i] = 1;
   }
 
+  const faces = face ? findFaces(face, w, h, n) : [];
+
+  // Framing: a portrait is about the face. When the photo shows the body far below the waist
+  // (a full-length shot), it is framed waist-up instead, the way a painter crops a bust: the
+  // body fades into smoke below the waist and the face comes out about twice as large.
+  // "Whole body" in the settings keeps the full figure.
+  if (faces.length && !wholeIn.checked) {
+    const rMax = Math.max(...faces.map(f => f.r));
+    const headH = 2.3 * rMax;                                     // the face blob is a little smaller than the head
+    const chin = Math.max(...faces.map(f => f.y + f.r));
+    const yc = Math.round(chin + 2.4 * headH);                     // about hip height
+    let sx0 = w, sx1 = -1, sy0 = h, sy1 = -1;
+    for (let y = 0; y < h; y++) for (let x = 0; x < w; x++)
+      if (alpha[y * w + x] > 0.5) { if (x < sx0) sx0 = x; if (x > sx1) sx1 = x; if (y < sy0) sy0 = y; sy1 = y; }
+    // only where it really makes the face larger on this screen: a tall phone already has room
+    // for the whole figure, and cropping a wide group there would only shrink it
+    const A = archBox(), availW = 2 * (A.fwMax - A.pad), availH = stage.h - A.pad * 1.3 - 30;
+    const bw = sx1 - sx0 + 1, scaleFull = Math.min(availW / bw, availH / (sy1 - sy0 + 1));
+    const scaleCrop = Math.min(availW / bw, availH / (yc - sy0 + 1));
+    if (sy1 > yc + 0.8 * headH && scaleCrop > scaleFull * 1.15) {
+      const band = 1.3 * headH;                                   // the fade covers roughly the belly
+      for (let y = 0; y < h; y++) {
+        const t = Math.max(0, Math.min(1, (yc - y) / band)), f = t * t * (3 - 2 * t);
+        if (f >= 1) continue;
+        for (let x = 0, i = y * w; x < w; x++, i++) alpha[i] *= f;
+      }
+    }
+  }
+
   // Where the photo's own edge cuts through the body (a chest cut off at the bottom, an arm at
   // the side), fade the body out towards that edge instead of ending on a hard straight line.
   // The faded part is drawn as thinning smoke, like a painted bust.
@@ -541,7 +851,6 @@ async function analyse(src, usePerson, pass = 0) {
     const i = y * w + x;
     if (alpha[i] > 0.5) { ax += x * alpha[i]; ay += y * alpha[i]; aw += alpha[i]; }
   }
-  const faces = face ? findFaces(face, w, h, n) : [];
   const hasFace = faces.length > 0;
   const focus = new Float32Array(n);
   const spots = hasFace ? faces.map(f => ({ x: f.x, y: f.y, s: 1.9 * f.r }))
@@ -740,14 +1049,17 @@ function diffusePoints(weight, w, h, scale) {
 function picks() {
   if (!shape) { for (const p of P) p.pi = -1; return; }
   const { cdf, total, weight, col, alpha, focus, w, h } = shape;
-  const pts = diffusePoints(weight, w, h, N / total);
+  // universe: about 1 star in 8 stays free and keeps orbiting around the portrait (a starfield)
+  const n = STYLE === 'universe' ? Math.round(P.length * 0.88) : P.length;
+  for (let k = n; k < P.length; k++) P[k].pi = -1;
+  const pts = diffusePoints(weight, w, h, n / total);
   for (let i = pts.length - 1; i > 0; i--) { const j = (Math.random() * (i + 1)) | 0; [pts[i], pts[j]] = [pts[j], pts[i]]; }
-  for (let k = 0; k < N; k++) {
+  for (let k = 0; k < n; k++) {
     const p = P[k];
     // diffusion gives ~N points; any shortfall is topped up from the importance CDF
     const idx = k < pts.length ? pts[k] : lowerBound(cdf, Math.random() * total);
     p.pi = idx;
-    p.areaU = Math.sqrt(total / (N * Math.max(weight[idx], 1e-6)));   // spacing in analysis pixels
+    p.areaU = Math.sqrt(total / (n * Math.max(weight[idx], 1e-6)));   // spacing in analysis pixels
     p.pa = Math.min(1, 0.08 + 0.92 * Math.pow(alpha[idx], 1.5));   // soft edge dots are faint, not a beaded outline
     { const t = Math.min(1, Math.max(0, (shape.core[idx] - 0.75) / 0.22)); p.inner = t * t * (3 - 2 * t); }
     const away = 1 - focus[idx];
@@ -799,6 +1111,10 @@ function layout() {
   // Paint coarse to fine (as in Hertzmann's layered painting): big dots first, detail dots on top,
   // so eyes, mouth and edges are never covered by a large skin dot.
   P.sort((a, b) => b.ps - a.ps);
+  // Sorting leaves the dots spread around memory in a random order, and the frame loop then
+  // spends most of its time waiting on memory. Fresh copies, made in drawing order, sit next
+  // to each other (measured: about a third of the frame time).
+  P = P.map(p => Object.assign(newParticleShape(), p));
   shape.dw = dw; shape.dh = dw * bh / bw; shape.cell = cell; shape.bcx = bcx; shape.bcy = bcy;
   shape.faceX = stage.cx + (shape.fcx - bcx) * cell;   // where the halo goes
   shape.faceY = stage.cy + (shape.fcy - bcy) * cell;
@@ -806,8 +1122,10 @@ function layout() {
 }
 
 function rebuildParticles() {
-  while (P.length < N) P.push(newParticle());
-  P.length = N;
+  const n = countFor();
+  while (P.length < n) P.push(newParticle());
+  P.length = n;
+  if (dotBuf.length < n * 8) dotBuf = new Float32Array(n * 8);
   picks();
   layout();
 }
@@ -983,6 +1301,8 @@ function buildFrame() {
   const bottom = Math.min(stage.bottom - 20, stage.cy + shape.dh / 2 + pad * 0.3);
   const top = Math.max(stage.top + 8, Math.min(stage.cy - shape.dh / 2 - pad, hy - R - 22));
   const ry = Math.min(fw, (bottom - top) * 0.55);
+  // the arch with its plinth: what a GIF shows (the empty screen around it would only add size)
+  shape.arch = { x0: Math.max(0, cx - fw - 40), y0: Math.max(0, top - 16), x1: Math.min(W, cx + fw + 40), y1: Math.min(H, bottom + 26) };
   // the halo must sit wholly inside the arch: shrink it until every point of its rim is inside
   const inside = (x, y) => {
     const ex = (x - cx) / (fw - 14), ey = (y - top - ry) / (ry - 14);
@@ -1026,6 +1346,7 @@ function toast(msg, ms = 4000) {
   clearTimeout(toastTimer);
   if (ms) toastTimer = setTimeout(() => toastEl.classList.remove('show'), ms);
 }
+let lastSource = null;
 async function useSource(src, usePerson) {
   if (busy || exporting) return;
   busy = true; syncButtons();
@@ -1033,6 +1354,7 @@ async function useSource(src, usePerson) {
   try {
     await new Promise(r => setTimeout(r, 30));          // let the message paint first
     const s = await analyse(src, usePerson);
+    lastSource = { src, usePerson };
     if (!s) {
       toast(usePerson && segError ? segNote() : 'No clear subject found. Try a photo where the person stands out from the background.', 10000);
       return;
@@ -1040,12 +1362,16 @@ async function useSource(src, usePerson) {
     shape = s;
     picks(); layout(); buildFrame();
     restartFromSmoke();
+    if (barEl.hidden) {                       // the bar rises in once, with the first portrait
+      barEl.classList.add('arrive');
+      barEl.addEventListener('animationend', () => barEl.classList.remove('arrive'), { once: true });
+    }
     emptyEl.hidden = true; barEl.hidden = false; wake();
     const extra = s.dropped && s.mode === 'person' ? ' Background people left out.' : '';
     toast(s.mode === 'person'
-      ? (s.faces > 1 ? `Background removed · ${s.faces} faces in focus.`
-         : s.hasFace ? 'Background removed · face in focus.'
-         : 'Background removed · no face found.') + extra
+      ? (s.faces > 1 ? `Background removed. ${s.faces} faces in focus.`
+         : s.hasFace ? 'Background removed. Face in focus.'
+         : 'Background removed. No face found.') + extra
       : (s.note || 'Shape ready.') + extra, s.note ? 10000 : 5000);
   } catch (err) {
     console.error(err);
@@ -1083,7 +1409,10 @@ function makeDemo() {
    offset by its delay (dIn while forming, dOut while dissolving), the way noise-threshold
    dissolve effects stage their particles. A free particle rides the curl-noise flow; what is
    drawn is an eased blend between that free smoke position and its place in the portrait. */
-const easeInOut = t => (t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2);
+// sine table for the twinkle (one lookup per star instead of Math.sin)
+const SIN = new Float32Array(1024), SIN_K = 1024 / (2 * Math.PI);
+for (let i = 0; i < 1024; i++) SIN[i] = Math.sin(i / SIN_K);
+const easeInOut = t => { if (t < 0.5) return 4 * t * t * t; const u = 2 - 2 * t; return 1 - u * u * u / 2; };   // per dot per frame: no Math.pow
 // While exporting, `seq` plays one fixed cycle: smoke -> portrait -> short hold -> smoke.
 let seq = null;
 function step(dt) {
@@ -1102,22 +1431,14 @@ function step(dt) {
   const Gs = shape ? G : 0;
 
   // Longer trails while it is smoke, crisp while it is a portrait.
-  ctx.globalCompositeOperation = 'source-over';
-  const trailA = 0.22 + 0.28 * Gs;
+  const U = STYLE === 'universe';
+  if (ctx) ctx.globalCompositeOperation = 'source-over';
+  const trailA = U ? 0.55 + 0.3 * Gs : 0.22 + 0.28 * Gs;    // stars stay sharp points, smoke leaves long trails
   // Smoke density is scaled by particle count per screen area, so a big screen with many
   // particles does not turn into a solid grey blanket. Quieter still behind the welcome card.
-  const smokeA = Math.min(0.036, 0.036 * 9000 / Math.max(1, P.length) * (W * H) / 1e6) * (shape ? 1 : 0.25);
-  if (bgCv) {
-    ctx.save(); ctx.setTransform(1, 0, 0, 1, 0, 0);
-    ctx.globalAlpha = trailA; ctx.drawImage(bgCv, 0, 0);
-    ctx.restore();
-  } else { ctx.fillStyle = `rgba(24,21,20,${trailA.toFixed(3)})`; ctx.fillRect(0, 0, W, H); }
-  if (frameCv) {
-    ctx.save(); ctx.setTransform(1, 0, 0, 1, 0, 0);
-    ctx.globalAlpha = 0.5 + 0.5 * Gs;
-    ctx.drawImage(frameCv, 0, 0);
-    ctx.restore();
-  }
+  const smokeA = Math.min(0.036, 0.036 * 9000 / Math.max(1, P.length) * (W * H) / 1e6) * (shape ? 1 : 0.18);
+  if (bgCv) drawLayer('bg', bgCv, 0, 0, W, H, trailA);
+  if (frameCv) drawLayer('frame', frameCv, 0, 0, W, H, 0.5 + 0.5 * Gs);
 
   const rot = rotateIn.checked ? Math.sin(T * 0.3) * 0.2 * Gs : 0;
   const ca = Math.cos(rot), sa = Math.sin(rot);
@@ -1138,6 +1459,44 @@ function step(dt) {
   const spring = 0.014 * k * (1 + 3 * calm), damp = Math.pow(0.9 - 0.06 * calm, k), swirl = 0.25 * (1 - calm);
   const ss = (a, b, v) => { const t = Math.min(1, Math.max(0, (v - a) / (b - a))); return t * t * (3 - 2 * t); };
   const uFin = shape && shape.cut && paint ? ss(0.86, 1, Gs) : 0;   // how far the photo layer has come in
+  // universe: where the galaxy turns, and how bright the stars are (dimmer behind the welcome card)
+  const gcx = stage.cx, gcy = shape ? stage.cy : H / 2, gR = Math.max(W, H) * 0.55;
+  const starA = shape ? 1 : 0.55;
+  let nd = 0;
+  if (dotBuf.length < P.length * 8) dotBuf = new Float32Array(P.length * 8);
+
+  // The finished portrait: the cut-out photo fades in over the last part of forming (the
+  // dots stay visible through it as texture) and is the first thing to go when it dissolves.
+  function photo() {
+  if (shape && shape.cut && paint) {
+    const u = uFin;
+    if (u > 0.002) {
+      const c = shape.cell;
+      const alphaU = u * (rot ? 0.55 : 0.92);   // fainter with sway, when the dots move in depth
+      const marks = stirMarks();
+      // Where it was stirred, the photo opens up so the scattering dots show; the opening
+      // closes again as the dots return.
+      // where the photo sits (the sway turns it by squeezing it sideways about the centre)
+      const x0 = stage.cx - shape.bcx * c * ca, x1 = x0 + shape.w * c * ca;
+      const y0 = stage.cy - shape.bcy * c, y1 = y0 + shape.h * c;
+      if (!marks.length) drawLayer('cut', shape.cut, x0, y0, x1, y1, alphaU);
+      else {
+        const g = stirCanvas();
+        g.setTransform(1, 0, 0, 1, 0, 0); g.clearRect(0, 0, g.canvas.width, g.canvas.height); g.setTransform(DPR, 0, 0, DPR, 0, 0);
+        g.drawImage(shape.cut, x0, y0, x1 - x0, y1 - y0);
+        g.globalCompositeOperation = 'destination-out';
+        for (const mk of marks) {
+          const gr = g.createRadialGradient(mk.x, mk.y, 0, mk.x, mk.y, mk.r);
+          gr.addColorStop(0, `rgba(0,0,0,${mk.a})`); gr.addColorStop(0.6, `rgba(0,0,0,${mk.a * 0.7})`); gr.addColorStop(1, 'rgba(0,0,0,0)');
+          g.fillStyle = gr; g.fillRect(mk.x - mk.r, mk.y - mk.r, mk.r * 2, mk.r * 2);
+        }
+        g.globalCompositeOperation = 'source-over';
+        drawLayer('stir', g.canvas, 0, 0, W, H, alphaU, true);
+      }
+    }
+  }
+  }
+  if (U) photo();             // universe: the photo is the glow, the stars sparkle on top
 
   for (const p of P) {
     // this particle's own progress inside G
@@ -1152,16 +1511,39 @@ function step(dt) {
     // free smoke position (skipped once a particle has settled into the portrait)
     if (p.e < 0.999 || dir < 0) {
       const c = flowAt(p.fx, p.fy);
-      p.fvx = p.fvx * dFree + c.x * 0.12 * k;
-      p.fvy = p.fvy * dFree + (c.y * 0.12 - 0.02) * k;    // buoyancy: smoke rises
-      p.fx += p.fvx * k; p.fy += p.fvy * k;
-      if (p.e < 0.02) {
-        if (p.fx < -30) p.fx = W + 30; else if (p.fx > W + 30) p.fx = -30;
-        if (p.fy < -30) p.fy = H + 30; else if (p.fy > H + 30) p.fy = -30;
+      if (U) {
+        // a slowly turning galaxy: each star circles the centre on a flattened orbit, faster
+        // near the middle, with a little noise so the arms stay loose
+        const dx = p.fx - gcx, dy = (p.fy - gcy) * 1.8, r = Math.sqrt(dx * dx + dy * dy) + 1;   // (Math.hypot is several times slower)
+        const v = 0.25 + 0.9 * Math.exp(-r / (gR * 0.6));
+        p.fvx = p.fvx * dFree + (-dy / r * v * 0.04 + c.x * 0.004 - dx * 0.00002) * k;
+        p.fvy = p.fvy * dFree + (dx / r * v * 0.04 / 1.8 + c.y * 0.004 - dy * 0.00001) * k;
+        p.fx += p.fvx * k; p.fy += p.fvy * k;
+        if (p.e < 0.02 && r > gR * 1.6) { const t = Math.random() * 6.283, q = gR * Math.sqrt(Math.random()); p.fx = gcx + Math.cos(t) * q; p.fy = gcy + Math.sin(t) * q / 1.8; p.fvx = p.fvy = 0; }
+      } else {
+        p.fvx = p.fvx * dFree + c.x * 0.12 * k;
+        p.fvy = p.fvy * dFree + (c.y * 0.12 - 0.02) * k;    // buoyancy: smoke rises
+        p.fx += p.fvx * k; p.fy += p.fvy * k;
+        if (p.e < 0.02) {
+          if (p.fx < -30) p.fx = W + 30; else if (p.fx > W + 30) p.fx = -30;
+          if (p.fy < -30) p.fy = H + 30; else if (p.fy > H + 30) p.fy = -30;
+        }
       }
     }
 
-    let x = p.fx, y = p.fy, s = p.smokeS, a = smokeA, key = SILVER_K;   // faint puffs: wisps, not a white mass
+    // free look: faint smoke puffs (wisps, not a white mass), or small twinkling stars
+    let x = p.fx, y = p.fy, s, a, key;
+    const tw = U ? SIN[((T * p.tw + p.ph) * SIN_K) & 1023] : 0;
+    if (U) {
+      s = p.starS; a = p.starA * starA * (0.6 + 0.4 * tw); key = paint ? p.starK : SILVER_K;
+      // stars that stay free around a portrait keep clear of the person (no streaks across a face)
+      if (p.pi < 0 && shape && Gs > 0) {
+        const qx = (p.fx - stage.cx) / (shape.dw * 0.62), qy = (p.fy - stage.cy) / (shape.dh * 0.6), q = qx * qx + qy * qy;
+        if (q < 1.6) a *= 1 - Gs * (q < 1 ? 1 : (1.6 - q) / 0.6);
+      }
+    }
+    else { s = p.smokeS; a = smokeA; key = SILVER_K; }
+    const freeK = key;
     if (E > 0.001) {
       const xr = p.lx * ca + p.lz * sa, zr = -p.lx * sa + p.lz * ca;
       // perspective relative to the unrotated pose: with no sway every dot sits exactly on
@@ -1173,9 +1555,9 @@ function step(dt) {
         tx += c.x * 4 * p.drift; ty += c.y * 4 * p.drift - 2 * p.drift;
       }
       x += (tx - x) * E; y += (ty - y) * E;
-      s += (p.ps * f - s) * E;
-      a += (p.pa - a) * E;
-      if (paint) key = E > 0.7 ? p.key : E > 0.35 ? p.keyMid : SILVER_K;   // silver smoke warms into colour
+      s += (p.ps * f * (U ? 0.55 : 1) - s) * E;           // stars keep small gaps between them
+      a += (p.pa * (U ? 0.82 + 0.18 * tw : 1) - a) * E;
+      if (paint) key = E > 0.7 ? p.key : E > 0.35 ? p.keyMid : freeK;   // silver smoke warms into colour
 
       // Stirred: dots under the finger or mouse are pushed outward and swirl away as smoke,
       // then a soft spring draws them back to their place in the portrait.
@@ -1188,7 +1570,7 @@ function step(dt) {
         }
       }
       if (p.ox || p.oy || p.ovx || p.ovy) {
-        const mag = Math.hypot(p.ox, p.oy);
+        const mag = Math.sqrt(p.ox * p.ox + p.oy * p.oy);
         if (mag > 2 && swirl > 0) { const c = flowAt(x + p.ox, y + p.oy); p.ovx += c.x * swirl * k; p.ovy += (c.y * swirl - 0.2 * swirl) * k; }
         p.ovx = (p.ovx - p.ox * spring) * damp; p.ovy = (p.ovy - p.oy * spring) * damp;
         p.ox += p.ovx * k; p.oy += p.ovy * k;
@@ -1202,45 +1584,27 @@ function step(dt) {
       // Once the photo layer is in, the dots on the soft outline step back so the edge reads
       // as soft smoke, not a string of beads (stirred dots come back in full).
       if (uFin > 0) {
-        const m = Math.min(1, Math.hypot(p.ox, p.oy) / 25);
+        const m = p.ox || p.oy ? Math.min(1, Math.sqrt(p.ox * p.ox + p.oy * p.oy) / 25) : 0;
         a *= 1 - uFin * (1 - p.inner) * 0.85 * (1 - m);
       }
     }
     p.x = x; p.y = y;
-    ctx.globalAlpha = a > 1 ? 1 : a;
-    ctx.drawImage(spriteFor(key), x - s / 2, y - s / 2, s, s);
-  }
-  // The finished portrait: the cut-out photo fades in over the last part of forming (the
-  // dots stay visible through it as texture) and is the first thing to go when it dissolves.
-  if (shape && shape.cut && paint) {
-    const u = uFin;
-    if (u > 0.002) {
-      const c = shape.cell;
-      const alphaU = u * (rot ? 0.55 : 0.9);   // with sway the dots move in depth, so the photo stays fainter
-      const marks = stirMarks();
-      // Where it was stirred, the photo opens up so the scattering dots show; the opening
-      // closes again as the dots return.
-      const g = marks.length ? stirCanvas() : ctx;
-      if (marks.length) { g.setTransform(1, 0, 0, 1, 0, 0); g.clearRect(0, 0, g.canvas.width, g.canvas.height); g.setTransform(DPR, 0, 0, DPR, 0, 0); }
-      g.save();
-      if (!marks.length) g.globalAlpha = alphaU;
-      g.translate(stage.cx, stage.cy);
-      g.scale(ca, 1);
-      g.drawImage(shape.cut, -shape.bcx * c, -shape.bcy * c, shape.w * c, shape.h * c);
-      g.restore();
-      if (marks.length) {
-        g.globalCompositeOperation = 'destination-out';
-        for (const mk of marks) {
-          const gr = g.createRadialGradient(mk.x, mk.y, 0, mk.x, mk.y, mk.r);
-          gr.addColorStop(0, `rgba(0,0,0,${mk.a})`); gr.addColorStop(0.6, `rgba(0,0,0,${mk.a * 0.7})`); gr.addColorStop(1, 'rgba(0,0,0,0)');
-          g.fillStyle = gr; g.fillRect(mk.x - mk.r, mk.y - mk.r, mk.r * 2, mk.r * 2);
-        }
-        g.globalCompositeOperation = 'source-over';
-        ctx.save(); ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.globalAlpha = alphaU; ctx.drawImage(g.canvas, 0, 0); ctx.restore();
-      }
+    if (a < 0.004) continue;
+    if (U) s *= 2.4;                                   // room for the glow around each star's core
+    if (ctx) {
+      const si = spriteFor(key, U);
+      ctx.globalAlpha = a > 1 ? 1 : a;
+      ctx.drawImage(sheetCv, (si % SHEET_COLS) * 32, ((si / SHEET_COLS) | 0) * 32, 32, 32, x - s / 2, y - s / 2, s, s);
+    } else {
+      const o = nd++ * 8;
+      dotBuf[o] = x; dotBuf[o + 1] = y; dotBuf[o + 2] = s;
+      dotBuf[o + 4] = (((key >> 10) & 31) * 8 + 4) / 255; dotBuf[o + 5] = (((key >> 5) & 31) * 8 + 4) / 255; dotBuf[o + 6] = ((key & 31) * 8 + 4) / 255;
+      dotBuf[o + 7] = a > 1 ? 1 : a;
     }
   }
-  ctx.globalAlpha = 1;
+  if (GLR) GLR.dots(dotBuf, nd, U);
+  if (!U) photo();
+  if (ctx) ctx.globalAlpha = 1;
 }
 
 /* ---------- touch / mouse: stir the smoke ----------
@@ -1283,15 +1647,41 @@ for (const ev of ['pointerup', 'pointerleave', 'pointercancel']) cv.addEventList
 
 let last = performance.now();
 let offline = false;          // true while a GIF is rendered frame by frame
+// Automatic quality: the work of each frame is timed (the processor part; drawing is done by
+// the graphics chip). When most frames in a 1.5 s window take over 11 ms (no room left for
+// 60 fps on a phone), the dot count drops by a quarter, or by half when they take over 22 ms,
+// down to 40 %. One slow frame (a photo loading, a texture upload) does not count; the first
+// second after a change is ignored. The change happens while the dots are smoke (scattered,
+// or early in forming), so a finished portrait never jumps.
+let costs = [], pendingQ = 0, quietUntil = 0;
 function frame(now) {
-  if (!offline) step(Math.min(0.067, (now - last) / 1000));   // up to 4 frames' worth on slow machines
+  if (!offline && !glLost) {
+    const t0 = performance.now();
+    step(Math.min(0.067, (now - last) / 1000));   // up to 4 frames' worth on slow machines
+    if (now - last < 250 && now > quietUntil && !busy) costs.push(performance.now() - t0);   // not right after a tab switch
+    if (costs.length >= 90) {
+      costs.sort((a, b) => a - b);
+      const typical = costs[45];                     // the median: one-off spikes do not count
+      if (typical > 11 && qScale > 0.4 && !exporting) pendingQ = Math.max(0.4, qScale * (typical > 22 ? 0.5 : 0.75));
+      costs = [];
+    }
+    if (pendingQ && !exporting && (!shape || G <= 0 || (dir > 0 && G < 0.25))) {
+      qScale = pendingQ; pendingQ = 0;
+      rebuildParticles();
+      if (shape && G > 0) restartFromSmoke();      // early in forming: carry on from where the dots are
+      quietUntil = now + 1000; costs = [];
+    }
+  }
   last = now;
   if (exporting === 'video' && rec) {
     if (seq && seq.done) rec.stop();
     else recLabel.textContent = `● Recording ${Math.floor((now - recStart) / 1000)} s`;
   }
   const want = dir > 0 ? 'Scatter' : 'Form';
-  if (toggleBtn.textContent !== want) toggleBtn.textContent = want;
+  if (toggleLabel.textContent !== want) {
+    toggleLabel.textContent = toggleBtn.title = want;
+    toggleBtn.classList.toggle('formed', dir < 0);     // the arrows show what pressing does: out to scatter, in to form
+  }
   requestAnimationFrame(frame);
 }
 
@@ -1302,19 +1692,100 @@ function download(blob, name) {
   const a = document.createElement('a');
   a.href = URL.createObjectURL(blob); a.download = name;
   document.body.appendChild(a); a.click(); a.remove();
-  setTimeout(() => URL.revokeObjectURL(a.href), 4000);
+  setTimeout(() => URL.revokeObjectURL(a.href), 60000);
 }
+
+/* ---------- the save sheet ----------
+   A download link alone fails silently on phones: in-app browsers (Instagram, Facebook,
+   TikTok...) block it, and iPhones often just open the file. So every save ends in a sheet
+   with a preview and the ways that do work there: the phone's own share sheet (Save to
+   Photos, WhatsApp...), a normal download, and press-and-hold on the picture. */
+const sheetWrap = $('sheetWrap'), sheetTitle = $('sheetTitle'), sheetProg = $('sheetProg'), sheetBar = $('sheetBar'),
+      sheetPct = $('sheetPct'), sheetPrev = $('sheetPrev'), sheetNote = $('sheetNote'),
+      sheetShare = $('sheetShare'), sheetDl = $('sheetDl'), sheetClose = $('sheetClose');
+const UA = navigator.userAgent;
+const IS_IOS = /iPad|iPhone|iPod/.test(UA) || (/Macintosh/.test(UA) && navigator.maxTouchPoints > 1);
+const IN_APP = (UA.match(/Instagram|FBAN|FBAV|FB_IAB|FBIOS|Messenger|Line\/|TikTok|musical_ly|BytedanceWebview|Snapchat|Twitter|LinkedInApp|Pinterest/i) || [])[0];
+const appName = () => /Instagram/i.test(IN_APP) ? 'Instagram' : /FB|Messenger/i.test(IN_APP) ? 'Facebook'
+                    : /TikTok|musical|Bytedance/i.test(IN_APP) ? 'TikTok' : 'this app';
+let sheetFile = null, sheetUrl = '', sheetOpener = null;
+
+function openSheet(title) {
+  sheetOpener = document.activeElement;
+  sheetTitle.textContent = title;
+  sheetPrev.replaceChildren(); sheetNote.textContent = '';
+  sheetWrap.hidden = false;
+}
+function sheetWorking(title) {
+  openSheet(title);
+  sheetProg.hidden = sheetPct.hidden = false; setProgress(0);
+  sheetShare.hidden = sheetDl.hidden = true;
+  sheetNote.textContent = 'Keep this page open: phones pause it if you switch apps.';
+  sheetClose.hidden = false; sheetClose.textContent = 'Cancel';
+  sheetClose.focus();
+}
+function setProgress(f) {
+  const pct = Math.max(0, Math.min(100, Math.round(f * 100)));
+  sheetBar.style.width = pct + '%'; sheetProg.setAttribute('aria-valuenow', pct);
+  sheetPct.textContent = pct + '%';
+}
+async function sheetResult(blob, name, kind) {
+  if (sheetWrap.hidden) openSheet('');
+  sheetTitle.textContent = kind === 'video' ? 'Your video is ready' : name.endsWith('.gif') ? 'Your GIF is ready' : 'Your image is ready';
+  sheetProg.hidden = sheetPct.hidden = true;
+  sheetFile = new File([blob], name, { type: blob.type });
+  if (sheetUrl) URL.revokeObjectURL(sheetUrl);
+  let el;
+  if (kind === 'video') {
+    sheetUrl = URL.createObjectURL(blob);
+    el = document.createElement('video'); el.src = sheetUrl; el.controls = el.loop = el.muted = el.playsInline = true; el.autoplay = true;
+  } else {
+    // a data: picture can be pressed-and-held to save in more browsers than a blob: one
+    const src = blob.size < 12e6 ? await new Promise(r => { const fr = new FileReader(); fr.onload = () => r(fr.result); fr.readAsDataURL(blob); })
+                                 : (sheetUrl = URL.createObjectURL(blob));
+    el = document.createElement('img'); el.src = src; el.alt = 'Preview of ' + name;
+  }
+  sheetPrev.replaceChildren(el);
+  const canShare = !!(navigator.canShare && navigator.canShare({ files: [sheetFile] }));
+  sheetShare.hidden = !canShare;
+  sheetDl.hidden = false; sheetDl.className = canShare ? '' : 'primary';
+  sheetClose.hidden = false; sheetClose.textContent = 'Close';
+  const mb = (blob.size / 1048576).toFixed(1) + ' MB';
+  const hold = kind === 'video' ? '' : IS_IOS ? ' Or press and hold the picture, then tap <b>Save to Photos</b>.' : '';
+  sheetNote.innerHTML = IN_APP
+    ? `${mb}. ${appName()}'s built-in browser often blocks saving.${hold} If nothing saves, tap <b>•••</b> at the top, choose <b>Open in browser</b>, and save again there.`
+    : canShare ? `${mb}. <b>Save or share</b> opens your phone's options (Save to Photos, WhatsApp, Instagram...).${hold}`
+               : `${mb}. <b>Download</b> saves it to your Downloads folder.${hold}`;
+  (canShare ? sheetShare : sheetDl).focus();
+}
+function closeSheet() {
+  if (exporting === 'gif') { cancelled = true; return; }     // Cancel while working: the GIF loop stops itself
+  sheetWrap.hidden = true; sheetPrev.replaceChildren(); sheetFile = null;
+  if (sheetUrl) { URL.revokeObjectURL(sheetUrl); sheetUrl = ''; }
+  if (sheetOpener && sheetOpener.focus) sheetOpener.focus();
+  wake();
+}
+sheetShare.onclick = async () => {
+  if (!sheetFile) return;
+  try { await navigator.share({ files: [sheetFile], title: 'Smoke Portrait' }); }
+  catch (e) { if (e.name !== 'AbortError') { toast('Sharing did not work here. Try Download instead.', 5000); sheetDl.focus(); } }
+};
+sheetDl.onclick = () => { if (sheetFile) download(sheetFile, sheetFile.name); };
+sheetClose.onclick = closeSheet;
+sheetWrap.addEventListener('pointerdown', e => { if (e.target === sheetWrap && exporting !== 'gif') closeSheet(); });
+window.addEventListener('keydown', e => { if (e.key === 'Escape' && !sheetWrap.hidden) closeSheet(); });
 // Fresh start for a recording: everything is smoke, then one cycle plays.
 function scatterAll() {
   for (const p of P) { p.x = p.fx = Math.random() * W; p.y = p.fy = Math.random() * H; p.fvx = p.fvy = 0; p.e = 0; }
   G = 0; dir = 1; hold = 0;
-  if (bgCv) { ctx.save(); ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.drawImage(bgCv, 0, 0); ctx.restore(); }
+  if (bgCv) drawLayer('bg', bgCv, 0, 0, W, H, 1);
 }
 function syncButtons() {
   const ex = !!exporting;
   pickBtn.disabled = demoBtn.disabled = newBtn.disabled = busy || ex;
-  toggleBtn.disabled = savePngBtn.disabled = countIn.disabled = busy || ex;
-  for (const b of [savePngBtn, saveGifBtn, saveVidBtn]) b.hidden = ex;
+  toggleBtn.disabled = saveBtn.disabled = countIn.disabled = busy || ex;
+  for (const b of document.querySelectorAll('.look button')) b.disabled = busy || ex;
+  saveBtn.hidden = ex; if (ex) closeSaveMenu();
   recLabel.hidden = cancelBtn.hidden = !ex;
 }
 function endExport() {
@@ -1331,43 +1802,58 @@ function savePng() {
   }
   hold = 0;
   for (let i = 0; i < 12; i++) step(1 / 30);       // settle and clear old trails
-  cv.toBlob(b => { download(b, 'smoke-portrait.png'); toast('Saved smoke-portrait.png'); }, 'image/png');
+  cv.toBlob(b => sheetResult(b, 'smoke-portrait.png', 'image'), 'image/png');
 }
 
-// GIF: rendered off the clock (fixed 12 fps) so it is smooth on any machine, then encoded.
+// A pause that lets the page repaint and take taps. setTimeout is slowed to once a second
+// or more in a background tab, which made a GIF look stuck; a message is not slowed.
+const yieldChan = new MessageChannel(), yieldQ = [];
+yieldChan.port1.onmessage = () => { const r = yieldQ.shift(); if (r) r(); };
+const yieldToPage = () => new Promise(r => { yieldQ.push(r); yieldChan.port2.postMessage(0); });
+
+// GIF: rendered off the clock (fixed 10 fps) so it is smooth on any machine, then encoded.
 async function saveGif() {
   if (!shape || exporting) return;
   exporting = 'gif'; cancelled = false; syncButtons();
   recLabel.textContent = 'Making GIF…';
+  sheetWorking('Making your GIF');
   let enc;
   try { await loadScript('lib/gifenc.js'); enc = self.GifEnc; }   // gifenc 1.0.3, MIT
-  catch { toast('Could not load the GIF encoder (lib/gifenc.js is missing).', 6000); endExport(); return; }
+  catch { toast('Could not load the GIF encoder (lib/gifenc.js is missing).', 6000); endExport(); closeSheet(); return; }
   const { GIFEncoder, quantize, applyPalette } = enc;
-  const gw = Math.min(480, W) & ~1, gh = Math.round(gw * H / W) & ~1;
+  // Only the portrait in its arch, at most 320 x 400: a phone-sized full screen made 10 MB
+  // GIFs that took minutes; this is a fraction of that and shares easily.
+  const A = shape.arch || { x0: 0, y0: 0, x1: W, y1: H };
+  const cw0 = A.x1 - A.x0, ch0 = A.y1 - A.y0, k = Math.min(1, 320 / cw0, 400 / ch0);
+  const gw = Math.max(2, Math.round(cw0 * k) & ~1), gh = Math.max(2, Math.round(ch0 * k) & ~1);
   const oc = document.createElement('canvas'); oc.width = gw; oc.height = gh;
   const og = oc.getContext('2d', { willReadFrequently: true });
   const gif = GIFEncoder();
-  const fps = 12, est = (0.5 + FORM_S + 1.5 + DISS_S + 0.6) * fps;
+  const sub = new Uint8ClampedArray(Math.ceil(gw * gh / 4) * 4);
+  const fps = 10, est = (0.5 + FORM_S + 1.5 + DISS_S + 0.6) * fps;
   offline = true; seq = { pre: 0.5, hold: 1.5, done: false }; scatterAll();
   let i = 0;
   while (!seq.done && !cancelled && i < 300) {
-    step(1 / 24); step(1 / 24);                     // two physics steps per GIF frame
-    og.drawImage(cv, 0, 0, gw, gh);
+    step(0.5 / fps); step(0.5 / fps);               // two physics steps per GIF frame
+    og.drawImage(cv, A.x0 * DPR, A.y0 * DPR, cw0 * DPR, ch0 * DPR, 0, 0, gw, gh);
     const px = og.getImageData(0, 0, gw, gh).data;
-    const palette = quantize(px, 128);
+    // palette from every 4th pixel: same colours, a third of the time
+    for (let a = 0, b = 0; a < px.length; a += 16, b += 4) { sub[b] = px[a]; sub[b + 1] = px[a + 1]; sub[b + 2] = px[a + 2]; sub[b + 3] = 255; }
+    const palette = quantize(sub, 96);
     gif.writeFrame(applyPalette(px, palette), gw, gh, { palette, delay: Math.round(1000 / fps) });
-    if (++i % 3 === 0) {
-      recLabel.textContent = `Making GIF ${Math.min(99, Math.round(100 * i / est))}%`;
-      await new Promise(r => setTimeout(r, 0));     // keep the page responsive
+    if (++i % 2 === 0) {
+      const f = Math.min(0.99, i / est);
+      recLabel.textContent = `Making GIF ${Math.round(100 * f)}%`; setProgress(f);
+      await yieldToPage();                          // keep the page responsive
     }
   }
   if (!cancelled) {
+    setProgress(1);
     gif.finish();
     const blob = new Blob([gif.bytes()], { type: 'image/gif' });
-    download(blob, 'smoke-portrait.gif');
-    toast(`Saved smoke-portrait.gif (${(blob.size / 1048576).toFixed(1)} MB, ${gw}×${gh}).`);
-  }
-  endExport();
+    endExport();
+    await sheetResult(blob, 'smoke-portrait.gif', 'image');
+  } else { endExport(); closeSheet(); toast('Cancelled.'); }
 }
 
 // Video: records the canvas in real time while one cycle plays. MP4 where the browser can
@@ -1393,8 +1879,9 @@ function saveVideo() {
     if (!cancelled && chunks.length) {
       const type = r.mimeType || mime || 'video/webm', ext = type.includes('mp4') ? 'mp4' : 'webm';
       const blob = new Blob(chunks, { type });
-      download(blob, 'smoke-portrait.' + ext);
-      toast(`Saved smoke-portrait.${ext} (${(blob.size / 1048576).toFixed(1)} MB).`);
+      endExport();
+      sheetResult(blob, 'smoke-portrait.' + ext, 'video');
+      return;
     }
     endExport();
   };
@@ -1405,8 +1892,7 @@ function saveVideo() {
 }
 function cancelExport() {
   cancelled = true;
-  if (exporting === 'video' && rec) rec.stop();      // GIF loop sees the flag itself
-  toast('Cancelled.');
+  if (exporting === 'video' && rec) { rec.stop(); toast('Cancelled.'); }   // the GIF loop sees the flag itself
 }
 
 /* ---------- controls ---------- */
@@ -1422,7 +1908,7 @@ function wake() {
 function sleep() {
   const ae = document.activeElement;
   const keyboardFocus = barEl.contains(ae) && ae.matches(':focus-visible');
-  if (barEl.hidden || exporting || !settingsEl.hidden || barEl.matches(':hover') || keyboardFocus) { idleTimer = setTimeout(sleep, 2500); return; }
+  if (barEl.hidden || exporting || !settingsEl.hidden || !sheetWrap.hidden || !saveMenu.hidden || barEl.matches(':hover') || keyboardFocus) { idleTimer = setTimeout(sleep, 2500); return; }
   barEl.classList.add('idle'); document.body.classList.add('idle');
 }
 for (const ev of ['pointermove', 'pointerdown', 'keydown', 'wheel']) window.addEventListener(ev, wake, { passive: true });
@@ -1456,10 +1942,58 @@ window.addEventListener('drop', e => {
 if (matchMedia('(prefers-reduced-motion: reduce)').matches) autoIn.checked = false;
 demoBtn.onclick = () => useSource(makeDemo(), false);
 toggleBtn.onclick = () => { if (dir > 0) startDissolve(); else if (shape) { dir = 1; hold = 0; } };
-savePngBtn.onclick = savePng;
-saveGifBtn.onclick = saveGif;
-saveVidBtn.onclick = saveVideo;
+// Save menu: Image / GIF / Video, opened from the one red Save button
+function openSaveMenu() { saveMenu.hidden = false; saveBtn.setAttribute('aria-expanded', 'true'); saveMenu.querySelector('button').focus(); }
+function closeSaveMenu(refocus) { if (saveMenu.hidden) return; saveMenu.hidden = true; saveBtn.setAttribute('aria-expanded', 'false'); if (refocus) saveBtn.focus(); }
+saveBtn.onclick = () => saveMenu.hidden ? openSaveMenu() : closeSaveMenu();
+for (const [b, f] of [[savePngBtn, savePng], [saveGifBtn, saveGif], [saveVidBtn, saveVideo]]) b.onclick = () => { closeSaveMenu(); f(); };
+saveMenu.addEventListener('keydown', e => {
+  const items = [...saveMenu.querySelectorAll('button')], i = items.indexOf(document.activeElement);
+  if (e.key === 'ArrowDown' || e.key === 'ArrowUp') { e.preventDefault(); items[(i + (e.key === 'ArrowDown' ? 1 : items.length - 1)) % items.length].focus(); }
+  else if (e.key === 'Escape') { e.stopPropagation(); closeSaveMenu(true); }
+  else if (e.key === 'Tab') closeSaveMenu();
+});
+window.addEventListener('pointerdown', e => { if (!saveMenu.hidden && !saveMenu.contains(e.target) && !saveBtn.contains(e.target)) closeSaveMenu(); });
 cancelBtn.onclick = cancelExport;
+// Icons move once when pressed (phones have no hover): the class restarts the animation
+document.addEventListener('pointerdown', e => {
+  const b = e.target.closest && e.target.closest('button');
+  const svg = b && b.querySelector('svg.i');
+  if (!svg) return;
+  svg.classList.remove('go'); void svg.getBoundingClientRect(); svg.classList.add('go');
+  setTimeout(() => svg.classList.remove('go'), 800);
+}, { passive: true });
+// Whole body / waist-up: remembered, and the current photo is framed again straight away
+try { wholeIn.checked = localStorage.getItem('whole') === '1'; } catch {}
+wholeIn.onchange = () => {
+  try { localStorage.setItem('whole', wholeIn.checked ? '1' : '0'); } catch {}
+  if (lastSource && !busy && !exporting) useSource(lastSource.src, lastSource.usePerson);
+};
+
+// Look: Smoke or Universe. Switching re-forms the portrait in the new look.
+function setLook(look, fromUser) {
+  STYLE = look;
+  try { localStorage.setItem('style', look); } catch {}
+  for (const g of document.querySelectorAll('.look')) {
+    g.dataset.on = look;
+    for (const b of g.querySelectorAll('button')) b.setAttribute('aria-checked', String(b.dataset.look === look));
+  }
+  $('lead').textContent = look === 'universe' ? 'Turn a photo of a person into a portrait that gathers out of the stars.'
+                                              : 'Turn a photo of a person into a portrait that condenses out of smoke.';
+  if (!fromUser) return;
+  rebuildParticles();
+  if (shape) restartFromSmoke();
+}
+for (const b of document.querySelectorAll('.look button')) {
+  b.onclick = () => { if (STYLE !== b.dataset.look) setLook(b.dataset.look, true); };
+  b.onkeydown = e => {                                 // arrow keys move between the two, as in any radio group
+    if (!['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown'].includes(e.key)) return;
+    e.preventDefault();
+    const other = b.parentElement.querySelector(`button[data-look="${b.dataset.look === 'smoke' ? 'universe' : 'smoke'}"]`);
+    other.focus(); other.click();
+  };
+}
+setLook(STYLE, false);
 countIn.oninput = () => { N = +countIn.value; countVal.textContent = N; rebuildParticles(); };
 
 // Keep everything on the device after the first visit to the hosted page (see sw.js).
